@@ -3,7 +3,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from fnmatch import fnmatchcase
 from itertools import islice
 from pathlib import Path
@@ -17,6 +17,13 @@ from coding_agent.workspace import Workspace
 _MAX_OUTPUT_BYTES = 64 * 1024
 _MAX_MATCH_COLUMNS = 4096
 _TRUNCATED = b"[truncated]"
+_BINARY_DIAGNOSTIC = re.compile(
+    rb'.*: binary file matches \(found "\\0" byte around offset \d+\)\r?\n'
+)
+
+
+class _BinaryFileError(ValueError):
+    pass
 
 
 async def search_text(workspace: Workspace, input: SearchTextInput) -> ToolResult:
@@ -25,7 +32,12 @@ async def search_text(workspace: Workspace, input: SearchTextInput) -> ToolResul
         relative = path.relative_to(workspace.root)
         if any(part.casefold() in _SKIP for part in relative.parts):
             return ToolResult("")
-        if not (path.is_dir() or path.is_file()):
+        if path.is_file():
+            if not await asyncio.to_thread(
+                lambda: path in _discover(workspace, path.parent, 1)
+            ):
+                return ToolResult("")
+        elif not path.is_dir():
             return ToolResult("Expected an existing file or directory.", is_error=True)
 
         rg = shutil.which("rg")
@@ -35,8 +47,6 @@ async def search_text(workspace: Workspace, input: SearchTextInput) -> ToolResul
             except FileNotFoundError:
                 pass  # The executable may have disappeared since discovery.
         return await asyncio.to_thread(_search_python, workspace, path, input)
-    except re.error as exc:
-        return ToolResult(f"Invalid regex: {exc}", is_error=True)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return ToolResult(str(exc), is_error=True)
 
@@ -100,21 +110,20 @@ async def _search_rg(
     assert process.stdout is not None and process.stderr is not None
     errors = asyncio.create_task(_read_errors(process.stderr))
     matches: list[str] = []
+    previous_path: Path | None = None
+    eligible = False
     try:
-        while len(matches) <= input.max_results:
-            try:
-                name = await process.stdout.readuntil(b"\0")
-            except asyncio.IncompleteReadError as exc:
-                if exc.partial:
-                    return ToolResult("Malformed ripgrep result.", is_error=True)
+        async for relative, location in _rg_matches(process.stdout):
+            if relative != previous_path:
+                previous_path = relative
+                eligible = _matches_glob(
+                    relative, input.glob
+                ) and await asyncio.to_thread(_is_text_file, workspace, relative)
+            if not eligible:
+                continue
+            matches.append(f"{relative.as_posix()}:{location}")
+            if len(matches) > input.max_results:
                 break
-            line = await process.stdout.readline()
-            relative = Path(name[:-1].decode("utf-8", errors="replace"))
-            if _matches_glob(relative, input.glob):
-                location = line.removesuffix(b"\n").removesuffix(b"\r")
-                matches.append(
-                    f"{relative.as_posix()}:{location.decode('utf-8', 'replace')}"
-                )
 
         if len(matches) <= input.max_results:
             exit_code = await process.wait()
@@ -137,6 +146,31 @@ async def _search_rg(
     return _render(matches, input.max_results)
 
 
+async def _rg_matches(stream: asyncio.StreamReader) -> AsyncIterator[tuple[Path, str]]:
+    filename = bytearray()
+    while line := await stream.readline():
+        name, separator, location = line.partition(b"\0")
+        if not separator and _BINARY_DIAGNOSTIC.fullmatch(line):
+            filename.clear()
+            continue
+        filename.extend(name)
+        if not separator:
+            # The NUL separator allows otherwise-valid paths containing newlines.
+            if len(filename) > _MAX_OUTPUT_BYTES:
+                raise ValueError("Malformed ripgrep result.")
+            continue
+        try:
+            relative = Path(filename.decode("utf-8"))
+        except UnicodeDecodeError:
+            filename.clear()
+            continue
+        filename.clear()
+        text = location.removesuffix(b"\n").removesuffix(b"\r")
+        yield relative, text.decode("utf-8", "replace")
+    if filename:
+        raise ValueError("Malformed ripgrep result.")
+
+
 async def _read_errors(stream: asyncio.StreamReader) -> str:
     captured = bytearray()
     while chunk := await stream.read(4096):
@@ -147,7 +181,10 @@ async def _read_errors(stream: asyncio.StreamReader) -> str:
 def _search_python(
     workspace: Workspace, path: Path, input: SearchTextInput
 ) -> ToolResult:
-    pattern = re.compile(input.pattern)
+    try:
+        pattern = re.compile(input.pattern)
+    except (re.error, OverflowError, RecursionError) as exc:
+        return ToolResult(f"Invalid regex: {exc}", is_error=True)
     paths = (path,) if path.is_file() else _discover(workspace, path, sys.maxsize)
     matches = _python_matches(workspace, paths, pattern, input)
     return _render(list(islice(matches, input.max_results + 1)), input.max_results)
@@ -167,16 +204,32 @@ def _python_matches(
             continue
         matches: list[str] = []
         try:
-            with path.open("rb") as source:
-                for number, line in enumerate(source, start=1):
-                    if _BINARY_CONTROL.search(line):
-                        break
-                    text = line.decode("utf-8").removesuffix("\n").removesuffix("\r")
-                    if len(matches) <= input.max_results and pattern.search(text):
-                        excerpt, _ = truncate_for_model(text, _MAX_MATCH_COLUMNS)
-                        excerpt = excerpt.replace("\n", " ")
-                        matches.append(f"{relative.as_posix()}:{number}:{excerpt}")
-                else:
-                    yield from matches
-        except UnicodeDecodeError:
+            for number, text in enumerate(_text_lines(path), start=1):
+                if len(matches) <= input.max_results and pattern.search(text):
+                    excerpt, _ = truncate_for_model(text, _MAX_MATCH_COLUMNS)
+                    excerpt = excerpt.replace("\n", " ")
+                    matches.append(f"{relative.as_posix()}:{number}:{excerpt}")
+        except (UnicodeDecodeError, _BinaryFileError):
             continue
+        yield from matches
+
+
+def _is_text_file(workspace: Workspace, relative: Path) -> bool:
+    try:
+        path = workspace.resolve(relative.as_posix())
+    except ValueError:
+        return False
+    try:
+        for _ in _text_lines(path):
+            pass
+    except (UnicodeDecodeError, _BinaryFileError, FileNotFoundError, IsADirectoryError):
+        return False
+    return True
+
+
+def _text_lines(path: Path) -> Iterator[str]:
+    with path.open("rb") as source:
+        for line in source:
+            if _BINARY_CONTROL.search(line):
+                raise _BinaryFileError
+            yield line.decode("utf-8").removesuffix("\n").removesuffix("\r")

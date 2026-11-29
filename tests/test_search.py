@@ -74,6 +74,24 @@ async def test_ripgrep_regex_error_is_model_visible(tmp_path, fake_rg):
 
 
 @pytest.mark.asyncio
+async def test_ripgrep_binary_diagnostics_do_not_hide_valid_matches(tmp_path, fake_rg):
+    line = b'match: binary file matches (found "\\0" byte around offset 0)'
+    (tmp_path / "code.txt").write_bytes(line + b"\n")
+    (tmp_path / "first.bin").write_bytes(b"\0match\n")
+    (tmp_path / "last.bin").write_bytes(b"\0match\n")
+    fake_rg(
+        b'first.bin: binary file matches (found "\\0" byte around offset 0)\n'
+        b"code.txt\x001:" + line + b"\n"
+        b'last.bin: binary file matches (found "\\0" byte around offset 0)\n'
+    )
+
+    result = await search_text(Workspace(tmp_path), SearchTextInput(pattern="match"))
+
+    assert not result.is_error
+    assert result.content == f"code.txt:1:{line.decode()}"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["ripgrep", "python"])
 async def test_search_finds_text_with_glob_and_exclusions(
     tmp_path, monkeypatch, backend
@@ -86,8 +104,8 @@ async def test_search_finds_text_with_glob_and_exclusions(
     (tmp_path / "src" / "main.txt").write_bytes(b"intro\r\nneedles: text\r\n")
     (tmp_path / "src" / "alternate.md").write_bytes(b"needles: other\n")
     (tmp_path / "src" / "binary.txt").write_bytes(b"needles: text\nline\x00\n")
-    if backend == "python":
-        (tmp_path / "src" / "nonutf8.txt").write_bytes(b"needles: \xff\n")
+    (tmp_path / "src" / "a-control.txt").write_bytes(b"needles: match\nno\x01\n")
+    (tmp_path / "src" / "b-nonutf8.txt").write_bytes(b"needles: match\nno\xff\n")
     (tmp_path / "src" / "NODE_MODULES").mkdir()
     (tmp_path / "src" / "NODE_MODULES" / "hidden.txt").write_bytes(b"needles: hidden\n")
     (tmp_path / "outside.txt").write_bytes(b"needles: outside path\n")
@@ -99,7 +117,7 @@ async def test_search_finds_text_with_glob_and_exclusions(
 
     result = await search_text(
         Workspace(tmp_path),
-        SearchTextInput(pattern="needle[s]:", path="src", glob="*.txt"),
+        SearchTextInput(pattern="needle[s]:", path="src", glob="*.txt", max_results=1),
     )
 
     assert not result.is_error
@@ -107,12 +125,52 @@ async def test_search_finds_text_with_glob_and_exclusions(
 
 
 @pytest.mark.asyncio
-async def test_python_fallback_regex_error_is_model_visible(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "pattern",
+    ["[", "a{999999999999}", "(" * 2000 + "a" + ")" * 2000],
+    ids=["syntax", "repeat-overflow", "nesting-depth"],
+)
+async def test_python_fallback_regex_error_is_model_visible(
+    tmp_path, monkeypatch, pattern
+):
     monkeypatch.setattr(shutil, "which", lambda _: None)
-    result = await search_text(Workspace(tmp_path), SearchTextInput(pattern="["))
+    result = await search_text(Workspace(tmp_path), SearchTextInput(pattern=pattern))
 
     assert result.is_error
     assert "regex" in result.content.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["ripgrep", "python"])
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+async def test_explicit_file_respects_git_discovery(
+    tmp_path, monkeypatch, backend, tracked
+):
+    if backend == "python":
+        monkeypatch.setattr(shutil, "which", lambda _: None)
+    elif not shutil.which("rg"):
+        pytest.skip("ripgrep is unavailable")
+    await asyncio.to_thread(
+        subprocess.run, ["git", "init", "-q"], cwd=tmp_path, check=True
+    )
+    (tmp_path / ".gitignore").write_text("*.txt\n", encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "code.txt").write_bytes(b"match\n")
+    if tracked:
+        await asyncio.to_thread(
+            subprocess.run,
+            ["git", "add", "-f", "src/code.txt"],
+            cwd=tmp_path,
+            check=True,
+        )
+
+    result = await search_text(
+        Workspace(tmp_path), SearchTextInput(pattern="match", path="src/code.txt")
+    )
+
+    assert not result.is_error
+    assert result.content == ("src/code.txt:1:match" if tracked else "")
 
 
 @pytest.mark.asyncio
