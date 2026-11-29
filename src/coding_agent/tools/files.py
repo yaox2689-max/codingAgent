@@ -166,7 +166,7 @@ def edit_file(workspace: Workspace, input: EditFileInput) -> ToolResult:
         path = workspace.resolve(input.path, for_write=True)
         source = _edit_source(path)
         if source is None:
-            if input.old_text or input.expected_sha256 is not None:
+            if input.old_text or "expected_sha256" in input.model_fields_set:
                 return ToolResult(
                     "Creation requires empty old_text and an omitted expected_sha256.",
                     is_error=True,
@@ -203,8 +203,12 @@ def edit_file(workspace: Workspace, input: EditFileInput) -> ToolResult:
 
         candidate = new_text.encode("utf-8")
         relative = path.relative_to(workspace.root).as_posix()
-        before = "/dev/null" if source is None else f"a/{relative}"
-        diff = _edit_diff(old_text, new_text, before, f"b/{relative}")
+        if source is None and not candidate:
+            # An empty creation has no line changes, so use Git's creation header.
+            diff = f"diff --git a/{relative} b/{relative}\nnew file mode 100644\n"
+        else:
+            before = "/dev/null" if source is None else f"a/{relative}"
+            diff = _edit_diff(old_text, new_text, before, f"b/{relative}")
         digest = hashlib.sha256(candidate).hexdigest()
 
         temporary = None

@@ -126,6 +126,32 @@ def test_edit_creates_utf8_file(tmp_path):
     assert "+你好\n" in result.content
 
 
+def test_edit_reports_creation_of_empty_file(tmp_path):
+    target = tmp_path / "empty.txt"
+    result = files.edit_file(
+        Workspace(tmp_path), EditFileInput(path=target.name, old_text="", new_text="")
+    )
+
+    assert not result.is_error
+    assert target.read_bytes() == b""
+    assert result.changed_files == ("empty.txt",)
+    assert hashlib.sha256(b"").hexdigest() in result.content
+    assert "diff --git a/empty.txt b/empty.txt\nnew file mode " in result.content
+
+
+def test_edit_creation_rejects_explicit_null_hash(tmp_path):
+    input = EditFileInput.model_validate_json(
+        '{"path":"new.txt","old_text":"","new_text":"after","expected_sha256":null}'
+    )
+
+    result = files.edit_file(Workspace(tmp_path), input)
+
+    assert result.is_error
+    assert "expected_sha256" in result.content
+    assert result.changed_files == ()
+    assert not list(tmp_path.iterdir())
+
+
 def test_edit_replaces_unique_match_and_reports_diff_and_hash(tmp_path):
     directory = tmp_path / "src"
     directory.mkdir()
@@ -190,11 +216,15 @@ def test_edit_rejects_unsafe_replacement(
 
 
 @pytest.mark.parametrize(
-    ("exists", "old_text", "sha256"),
-    [(True, "before", None), (False, "before", None), (False, "", "0" * 64)],
+    ("exists", "old_text", "hash_fields"),
+    [
+        (True, "before", {}),
+        (False, "before", {}),
+        (False, "", {"expected_sha256": "0" * 64}),
+    ],
 )
 def test_edit_requires_creation_or_hash_preconditions(
-    tmp_path, exists, old_text, sha256
+    tmp_path, exists, old_text, hash_fields
 ):
     target = tmp_path / "f.txt"
     if exists:
@@ -206,7 +236,7 @@ def test_edit_requires_creation_or_hash_preconditions(
             path=target.name,
             old_text=old_text,
             new_text="after",
-            expected_sha256=sha256,
+            **hash_fields,
         ),
     )
 
@@ -254,8 +284,10 @@ def test_edit_replace_failure_keeps_original_and_removes_temp_file(
 @pytest.mark.parametrize("original", [None, b"before"])
 def test_edit_does_not_overwrite_newer_file(tmp_path, monkeypatch, original):
     target = tmp_path / "f.txt"
+    hash_fields = {}
     if original is not None:
         target.write_bytes(original)
+        hash_fields["expected_sha256"] = hashlib.sha256(original).hexdigest()
 
     make_temp = tempfile.NamedTemporaryFile
 
@@ -270,9 +302,7 @@ def test_edit_does_not_overwrite_newer_file(tmp_path, monkeypatch, original):
             path=target.name,
             old_text="" if original is None else "before",
             new_text="after",
-            expected_sha256=None
-            if original is None
-            else hashlib.sha256(original).hexdigest(),
+            **hash_fields,
         ),
     )
 
