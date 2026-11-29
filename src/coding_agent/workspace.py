@@ -26,12 +26,11 @@ class Workspace:
             raise ValueError("Path is outside the workspace.")
         if for_write:
             if any(
-                part.casefold() == ".git"
-                for part in (*path.parts, *resolved.relative_to(self.root).parts)
+                part.casefold() == ".git" for part in (*path.parts, *resolved.parts)
             ):
                 raise ValueError("Cannot write Git metadata.")
-            if not candidate.exists():
-                parent = candidate.parent.resolve(strict=True)
+            if not resolved.exists():
+                parent = resolved.parent.resolve(strict=True)
                 if not parent.is_relative_to(self.root) or not parent.is_dir():
                     raise ValueError("Invalid parent for new file.")
         return resolved

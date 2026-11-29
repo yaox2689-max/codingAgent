@@ -30,6 +30,33 @@ def test_git_metadata_writes_denied(tmp_path, name):
         Workspace(tmp_path).resolve(name, for_write=True)
 
 
+def test_workspace_inside_git_metadata_denies_writes(tmp_path):
+    root = tmp_path / ".git" / "refs"
+    root.mkdir(parents=True)
+    with pytest.raises(ValueError):
+        Workspace(root).resolve("new-ref", for_write=True)
+
+
+def test_dangling_link_requires_existing_destination_parent(tmp_path):
+    link = tmp_path / "alias"
+    target = tmp_path / "missing" / "file"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Create the junction before removing its target and the target's parent.
+        target.mkdir(parents=True)
+        subprocess.run(
+            ["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True
+        )
+        target.rmdir()
+        target.parent.rmdir()
+    assert link.resolve(strict=False) == tmp_path.resolve() / "missing" / "file"
+    with pytest.raises((ValueError, FileNotFoundError)):
+        Workspace(tmp_path).resolve("alias", for_write=True)
+
+
 def test_external_directory_link_denied_for_read_and_creation(tmp_path):
     root = tmp_path / "root"
     root.mkdir()
