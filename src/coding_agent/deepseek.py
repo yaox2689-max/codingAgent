@@ -88,13 +88,11 @@ def _assistant_turn(completion: ChatCompletion) -> AssistantTurn:
         raise DeepSeekError("DeepSeek returned no assistant choice.")
 
     message = completion.choices[0].message
-    transcript: dict[str, Any] = {"role": message.role, "content": message.content}
     calls: list[ToolCall] = []
-    if message.tool_calls:
-        transcript["tool_calls"] = []
-        for call in message.tool_calls:
-            if call.type != "function":
-                raise DeepSeekError("DeepSeek returned an unsupported tool call type.")
-            calls.append(ToolCall(call.id, call.function.name, call.function.arguments))
-            transcript["tool_calls"].append(call.model_dump())
-    return AssistantTurn(transcript, message.content or "", tuple(calls))
+    for call in message.tool_calls or ():
+        if call.type != "function":
+            raise DeepSeekError("DeepSeek returned an unsupported tool call type.")
+        calls.append(ToolCall(call.id, call.function.name, call.function.arguments))
+    return AssistantTurn(
+        message.model_dump(exclude_unset=True), message.content or "", tuple(calls)
+    )

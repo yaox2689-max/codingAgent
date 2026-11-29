@@ -113,6 +113,20 @@ async def test_complete_maps_request_and_preserves_tool_call(sdk_call, content):
     )
 
 
+async def test_complete_preserves_explicitly_empty_tool_calls(sdk_call):
+    sdk, create = sdk_call
+    response = completion("Done.")
+    response.choices[0].message.tool_calls = []
+    create.return_value = response
+    model = DeepSeekClient(API_KEY, sdk_client=sdk)
+
+    turn = await model.complete([], [])
+
+    assert turn == AssistantTurn(
+        {"role": "assistant", "content": "Done.", "tool_calls": []}, "Done.", ()
+    )
+
+
 async def test_complete_returns_success_on_third_attempt(sdk_call):
     sdk, create = sdk_call
     create.side_effect = [status_error(503), status_error(503), completion("Done.")]
