@@ -215,12 +215,12 @@ async def _terminate_tree(
             try:
                 await asyncio.wait_for(killer.wait(), timeout=_TASKKILL_TIMEOUT)
             except TimeoutError:
+                # Asyncio tracks helper exit independently of job cleanup.
                 if killer.returncode is None:
                     try:
                         killer.kill()
                     except ProcessLookupError:
                         pass
-                await killer.wait()
         except OSError:
             pass
     if job is not None:

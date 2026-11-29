@@ -145,7 +145,9 @@ async def test_each_command_call_requires_approval(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["timeout", "event", "task", "orphan", "cleanup"])
+@pytest.mark.parametrize(
+    "stop", ["timeout", "event", "task", "orphan", "cleanup", "stalled_taskkill"]
+)
 async def test_stopping_command_reaps_parent_and_child(tmp_path, stop, monkeypatch):
     command = _python_command(
         tmp_path,
@@ -171,6 +173,7 @@ async def test_stopping_command_reaps_parent_and_child(tmp_path, stop, monkeypat
     cancel = asyncio.Event()
     cleanup_started = asyncio.Event()
     release_cleanup = asyncio.Event()
+    taskkill_killed = asyncio.Event()
     pid_file = tmp_path / "pids"
 
     if stop == "cleanup":
@@ -183,6 +186,25 @@ async def test_stopping_command_reaps_parent_and_child(tmp_path, stop, monkeypat
             return await spawn(executable, *args, **kwargs)
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", delay_taskkill)
+    elif stop == "stalled_taskkill":
+        spawn = asyncio.create_subprocess_exec
+
+        class StalledTaskkill:
+            returncode = None
+
+            async def wait(self) -> int:
+                await release_cleanup.wait()
+                return 0
+
+            def kill(self) -> None:
+                taskkill_killed.set()
+
+        async def stall_taskkill(executable, *args, **kwargs):
+            if Path(executable).name.casefold() == "taskkill.exe":
+                return StalledTaskkill()
+            return await spawn(executable, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", stall_taskkill)
 
     async def on_output(chunk: str) -> None:
         if "tree ready" in chunk:
@@ -202,7 +224,7 @@ async def test_stopping_command_reaps_parent_and_child(tmp_path, stop, monkeypat
     )
     try:
         await asyncio.wait_for(ready.wait(), timeout=6)
-        if stop in {"event", "cleanup"}:
+        if stop in {"event", "cleanup", "stalled_taskkill"}:
             cancel.set()
         if stop == "cleanup":
             await asyncio.wait_for(cleanup_started.wait(), timeout=3)
@@ -213,9 +235,13 @@ async def test_stopping_command_reaps_parent_and_child(tmp_path, stop, monkeypat
             release_cleanup.set()
         if stop == "task":
             runner.cancel()
+        if stop == "stalled_taskkill":
+            await asyncio.wait_for(taskkill_killed.wait(), timeout=5)
 
-        finished, _ = await asyncio.wait({runner}, timeout=8)
-        assert runner in finished
+        finished, _ = await asyncio.wait(
+            {runner}, timeout=4 if stop == "stalled_taskkill" else 8
+        )
+        assert runner in finished, "Command cleanup did not finish"
         if stop in {"task", "cleanup"}:
             with pytest.raises(asyncio.CancelledError):
                 runner.result()
