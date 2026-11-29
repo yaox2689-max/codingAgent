@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+from pathlib import Path
 
 import pytest
 from fakes import FakeIO
@@ -18,6 +21,17 @@ from coding_agent.workspace import Workspace
 
 def _call(name: str, **arguments: object) -> ToolCall:
     return ToolCall("1", name, json.dumps(arguments))
+
+
+def _link_directory(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 @pytest.mark.parametrize(
@@ -223,3 +237,36 @@ async def test_explicit_sensitive_search_requires_approval(tmp_path):
         "search_text",
     ]
     assert all(not request.can_remember for request in io.approval_requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["read_file", "search_text"])
+async def test_approval_cannot_follow_a_retargeted_alias(tmp_path, tool_name):
+    initial = tmp_path / "initial"
+    replacement = tmp_path / "replacement"
+    initial.mkdir()
+    replacement.mkdir()
+    (initial / ".env").write_text("value=initial", encoding="utf-8")
+    (replacement / ".env").write_text("value=replacement", encoding="utf-8")
+    alias = tmp_path / "alias"
+    _link_directory(alias, initial)
+
+    class RetargetOnApproval(FakeIO):
+        async def approve(self, request: ApprovalRequest) -> bool:
+            if os.name == "nt":
+                alias.rmdir()
+            else:
+                alias.unlink()
+            _link_directory(alias, replacement)
+            return await super().approve(request)
+
+    io = RetargetOnApproval()
+    tools = LocalTools(Workspace(tmp_path), PermissionPolicy(), io)
+    arguments = {"pattern": "value"} if tool_name == "search_text" else {}
+
+    result = await tools.execute(_call(tool_name, path="alias/.env", **arguments))
+
+    assert len(io.approval_requests) == 1
+    assert result.is_error
+    assert "value=replacement" not in result.content
+    assert "value=initial" not in result.content

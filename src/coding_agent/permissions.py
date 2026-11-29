@@ -55,6 +55,16 @@ class PermissionPolicy:
         *,
         workspace: Workspace | None = None,
     ) -> Decision:
+        decision, _ = self.authorize(tool_name, arguments, workspace=workspace)
+        return decision
+
+    def authorize(
+        self,
+        tool_name: str,
+        arguments: BaseModel,
+        *,
+        workspace: Workspace | None = None,
+    ) -> tuple[Decision, Path | None]:
         match tool_name, arguments:
             case "run_command", RunCommandInput(cwd=path):
                 decision: Decision = "ask"
@@ -67,25 +77,25 @@ class PermissionPolicy:
             ):
                 decision = "allow"
             case _:
-                return "deny"
+                return "deny", None
 
         try:
             workspace = workspace if workspace is not None else Workspace(Path.cwd())
             resolved = workspace.resolve(path, for_write=tool_name == "edit_file")
             if tool_name == "run_command" and not resolved.is_dir():
-                return "deny"
+                return "deny", None
+            reads_file = tool_name == "read_file" or (
+                tool_name == "search_text" and resolved.is_file()
+            )
         except (OSError, ValueError):
-            return "deny"
+            return "deny", None
 
-        reads_file = tool_name == "read_file" or (
-            tool_name == "search_text" and resolved.is_file()
-        )
         if reads_file and (
             is_sensitive_path(Path(path))
             or is_sensitive_path(resolved.relative_to(workspace.root))
         ):
             decision = "ask"
-        return "allow" if self.auto else decision
+        return ("allow" if self.auto else decision), resolved
 
     def remember_all_edits(self) -> None:
         self._allow_edits = True

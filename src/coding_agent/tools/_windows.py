@@ -12,6 +12,8 @@ _PROCESS_SET_QUOTA = 0x0100
 _THREAD_SUSPEND_RESUME = 0x0002
 _TH32CS_SNAPTHREAD = 0x00000004
 _JOB_BASIC_ACCOUNTING = 1
+_JOB_EXTENDED_LIMITS = 9
+_JOB_LIMIT_KILL_ON_CLOSE = 0x00002000
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 _DWORD_ERROR = 0xFFFFFFFF
 
@@ -38,6 +40,31 @@ class _JobAccounting(ctypes.Structure):
         ("total_processes", wintypes.DWORD),
         ("active_processes", wintypes.DWORD),
         ("terminated_processes", wintypes.DWORD),
+    ]
+
+
+class _JobBasicLimits(ctypes.Structure):
+    _fields_ = [
+        ("process_user_time", ctypes.c_int64),
+        ("job_user_time", ctypes.c_int64),
+        ("flags", wintypes.DWORD),
+        ("min_working_set", ctypes.c_size_t),
+        ("max_working_set", ctypes.c_size_t),
+        ("active_process_limit", wintypes.DWORD),
+        ("affinity", ctypes.c_size_t),
+        ("priority_class", wintypes.DWORD),
+        ("scheduling_class", wintypes.DWORD),
+    ]
+
+
+class _JobExtendedLimits(ctypes.Structure):
+    _fields_ = [
+        ("basic_limits", _JobBasicLimits),
+        ("io_counters", ctypes.c_uint64 * 6),
+        ("process_memory_limit", ctypes.c_size_t),
+        ("job_memory_limit", ctypes.c_size_t),
+        ("peak_process_memory", ctypes.c_size_t),
+        ("peak_job_memory", ctypes.c_size_t),
     ]
 
 
@@ -70,6 +97,13 @@ class WindowsJob:
             wintypes.LPVOID,
         )
         kernel.QueryInformationJobObject.restype = wintypes.BOOL
+        kernel.SetInformationJobObject.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        )
+        kernel.SetInformationJobObject.restype = wintypes.BOOL
         kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
         kernel.CloseHandle.restype = wintypes.BOOL
         self._kernel = kernel
@@ -78,6 +112,14 @@ class WindowsJob:
         self._job = self._kernel.CreateJobObjectW(None, None)
         if not self._job:
             raise ctypes.WinError(ctypes.get_last_error())
+        limits = _JobExtendedLimits()
+        limits.basic_limits.flags = _JOB_LIMIT_KILL_ON_CLOSE
+        if not self._kernel.SetInformationJobObject(
+            self._job, _JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
         return self
 
     def __exit__(
@@ -86,7 +128,12 @@ class WindowsJob:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        self._kernel.CloseHandle(self._job)
+        self.close()
+
+    def close(self) -> None:
+        if self._job:
+            self._kernel.CloseHandle(self._job)
+            self._job = None
 
     def start(self, pid: int) -> None:
         kernel = self._kernel

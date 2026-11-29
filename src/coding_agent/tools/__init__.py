@@ -139,31 +139,37 @@ class LocalTools:
 
         if call.name == "edit_file" and not self.allow_edit:
             return ToolResult("File editing is disabled.", is_error=True)
-        decision = self.policy.check(call.name, arguments, workspace=self.workspace)
-        if decision == "deny":
+        decision, target = self.policy.authorize(
+            call.name, arguments, workspace=self.workspace
+        )
+        if target is None:
             return ToolResult(f"Permission denied for {call.name}.", is_error=True)
+        relative = target.relative_to(self.workspace.root).as_posix()
         if decision == "ask":
             match arguments:
-                case ReadFileInput(path=path):
-                    description = f"Read potentially sensitive file {path}?"
-                case SearchTextInput(path=path):
-                    description = f"Search potentially sensitive file {path}?"
+                case ReadFileInput():
+                    description = f"Read potentially sensitive file {relative}?"
+                case SearchTextInput():
+                    description = f"Search potentially sensitive file {relative}?"
                 case EditFileInput(path=path):
                     description = f"Edit {path}?"
-                case RunCommandInput(command=command, cwd=cwd):
-                    try:
-                        directory = self.workspace.resolve(cwd)
-                    except (OSError, ValueError) as exc:
-                        return ToolResult(str(exc), is_error=True)
-                    description = f"Command: {command}\nWorking directory: {directory}"
-                    # Use the displayed directory even if an alias changes during approval.
-                    arguments.cwd = directory.relative_to(
-                        self.workspace.root
-                    ).as_posix()
+                case RunCommandInput(command=command):
+                    description = f"Command: {command}\nWorking directory: {target}"
                 case _:
                     return ToolResult("Unsupported approval request.", is_error=True)
             if not await self.io.approve(ApprovalRequest(call.name, description)):
                 return ToolResult(f"Approval declined for {call.name}.", is_error=True)
+
+        if isinstance(arguments, (ReadFileInput, SearchTextInput)):
+            if decision == "ask":
+                try:
+                    if self.workspace.resolve(arguments.path) != target:
+                        raise ValueError(
+                            "Path resolved to a different target during approval."
+                        )
+                except (OSError, ValueError) as exc:
+                    return ToolResult(str(exc), is_error=True)
+            arguments.path = relative
 
         match arguments:
             case ListFilesInput():
@@ -179,6 +185,7 @@ class LocalTools:
             case EditFileInput():
                 return await asyncio.to_thread(edit_file, self.workspace, arguments)
             case RunCommandInput():
+                arguments.cwd = relative
                 return await run_command(
                     self.workspace, arguments, self.io.write_text, self.cancel_event
                 )

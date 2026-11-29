@@ -16,6 +16,7 @@ from coding_agent.workspace import Workspace
 
 _OUTPUT_LIMIT = 40 * 1024
 _TRUNCATED = b"\n[output truncated]\n"
+_TASKKILL_TIMEOUT = 2
 type OutputHandler = Callable[[str], Awaitable[None]]
 
 
@@ -78,13 +79,7 @@ async def _execute(
         process = await asyncio.shield(launching)
     except asyncio.CancelledError:
         # Keep the process handle when cancellation happens during launch.
-        try:
-            process = await launching
-        except (OSError, ValueError):
-            pass
-        else:
-            await _terminate_tree(process, job)
-            await process.communicate()
+        await _wait_for_cleanup(asyncio.create_task(_cancel_launch(launching, job)))
         raise
 
     assert process.stdout is not None and process.stderr is not None
@@ -113,13 +108,9 @@ async def _execute(
         if cancelled is not None:
             cancelled.cancel()
         if not finished:
-            await _terminate_tree(process, job)
-            for reader in readers:
-                reader.cancel()
-            await asyncio.gather(*readers, return_exceptions=True)
-            # Drain the pipes even if the output handler was interrupted.
-            await process.communicate()
-            await asyncio.gather(completion, return_exceptions=True)
+            await _wait_for_cleanup(
+                asyncio.create_task(_cleanup_process(process, job, readers, completion))
+            )
 
     header = (
         f"Exit code: {process.returncode}\n"
@@ -155,6 +146,51 @@ async def _stream(
             return
 
 
+async def _wait_for_cleanup(cleanup: asyncio.Task[None]) -> None:
+    # Keep the job context alive even if the caller is cancelled repeatedly.
+    cancellation = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    cleanup.result()
+    if cancellation is not None:
+        raise cancellation
+
+
+async def _cancel_launch(
+    launching: asyncio.Task[asyncio.subprocess.Process], job: WindowsJob | None
+) -> None:
+    try:
+        process = await launching
+    except (OSError, ValueError):
+        return
+    await _cleanup_process(process, job)
+
+
+async def _cleanup_process(
+    process: asyncio.subprocess.Process,
+    job: WindowsJob | None,
+    readers: tuple[asyncio.Task[None], ...] = (),
+    completion: Awaitable[object] | None = None,
+) -> None:
+    try:
+        await _terminate_tree(process, job)
+    except OSError:
+        if job is not None:
+            job.close()
+        raise
+    finally:
+        for reader in readers:
+            reader.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
+        # Drain the pipes even if the output handler was interrupted.
+        await process.communicate()
+        if completion is not None:
+            await asyncio.gather(completion, return_exceptions=True)
+
+
 async def _terminate_tree(
     process: asyncio.subprocess.Process, job: WindowsJob | None
 ) -> None:
@@ -176,7 +212,15 @@ async def _terminate_tree(
                 stderr=asyncio.subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            await killer.wait()
+            try:
+                await asyncio.wait_for(killer.wait(), timeout=_TASKKILL_TIMEOUT)
+            except TimeoutError:
+                if killer.returncode is None:
+                    try:
+                        killer.kill()
+                    except ProcessLookupError:
+                        pass
+                await killer.wait()
         except OSError:
             pass
     if job is not None:
