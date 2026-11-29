@@ -202,3 +202,34 @@ async def test_search_byte_limit_includes_the_marker_and_its_newline(
     assert not result.is_error
     assert len(result.content.encode("utf-8")) <= 64 * 1024
     assert result.content.endswith("\n[truncated]")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["ripgrep", "python"])
+@pytest.mark.parametrize("include_sensitive", [False, True])
+async def test_directory_search_omits_sensitive_matches(
+    tmp_path, monkeypatch, backend, include_sensitive
+):
+    if backend == "python":
+        monkeypatch.setattr(shutil, "which", lambda _: None)
+    elif not shutil.which("rg"):
+        pytest.skip("ripgrep is unavailable")
+    for name in [
+        ".ENV.local",
+        "test.pem",
+        "credentials.json",
+        ".aws/extra.txt",
+        "code.txt",
+    ]:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"needle from {name}", encoding="utf-8")
+
+    result = await search_text(
+        Workspace(tmp_path),
+        SearchTextInput(pattern="needle"),
+        include_sensitive=include_sensitive,
+    )
+
+    assert not result.is_error
+    assert result.content == "code.txt:1:needle from code.txt"

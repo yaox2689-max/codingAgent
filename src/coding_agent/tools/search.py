@@ -10,6 +10,7 @@ from pathlib import Path
 
 from coding_agent.agent import ToolResult
 from coding_agent.context import truncate_for_model
+from coding_agent.permissions import is_sensitive_path
 from coding_agent.tools import SearchTextInput
 from coding_agent.tools.files import _BINARY_CONTROL, _SKIP, _discover
 from coding_agent.workspace import Workspace
@@ -26,27 +27,38 @@ class _BinaryFileError(ValueError):
     pass
 
 
-async def search_text(workspace: Workspace, input: SearchTextInput) -> ToolResult:
+async def search_text(
+    workspace: Workspace, input: SearchTextInput, *, include_sensitive: bool = False
+) -> ToolResult:
     try:
         path = workspace.resolve(input.path)
         relative = path.relative_to(workspace.root)
         if any(part.casefold() in _SKIP for part in relative.parts):
             return ToolResult("")
         if path.is_file():
+            if not include_sensitive and is_sensitive_path(Path(input.path)):
+                return ToolResult("")
             if not await asyncio.to_thread(
                 lambda: path in _discover(workspace, path.parent, 1)
             ):
                 return ToolResult("")
         elif not path.is_dir():
             return ToolResult("Expected an existing file or directory.", is_error=True)
+        else:
+            # Approval for an explicit file never expands to a recursive search.
+            include_sensitive = False
 
         rg = shutil.which("rg")
         if rg is not None:
             try:
-                return await _search_rg(rg, workspace, relative, input)
+                return await _search_rg(
+                    rg, workspace, relative, input, include_sensitive
+                )
             except FileNotFoundError:
                 pass  # The executable may have disappeared since discovery.
-        return await asyncio.to_thread(_search_python, workspace, path, input)
+        return await asyncio.to_thread(
+            _search_python, workspace, path, input, include_sensitive
+        )
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return ToolResult(str(exc), is_error=True)
 
@@ -76,7 +88,11 @@ def _render(matches: list[str], limit: int) -> ToolResult:
 
 
 async def _search_rg(
-    executable: str, workspace: Workspace, path: Path, input: SearchTextInput
+    executable: str,
+    workspace: Workspace,
+    path: Path,
+    input: SearchTextInput,
+    include_sensitive: bool,
 ) -> ToolResult:
     exclusions = [arg for name in sorted(_SKIP) for arg in ("--iglob", f"!**/{name}")]
     process = await asyncio.create_subprocess_exec(
@@ -118,7 +134,12 @@ async def _search_rg(
                 previous_path = relative
                 eligible = _matches_glob(
                     relative, input.glob
-                ) and await asyncio.to_thread(_is_text_file, workspace, relative)
+                ) and await asyncio.to_thread(
+                    _is_text_file,
+                    workspace,
+                    relative,
+                    include_sensitive and relative == path,
+                )
             if not eligible:
                 continue
             matches.append(f"{relative.as_posix()}:{location}")
@@ -179,14 +200,16 @@ async def _read_errors(stream: asyncio.StreamReader) -> str:
 
 
 def _search_python(
-    workspace: Workspace, path: Path, input: SearchTextInput
+    workspace: Workspace, path: Path, input: SearchTextInput, include_sensitive: bool
 ) -> ToolResult:
     try:
         pattern = re.compile(input.pattern)
     except (re.error, OverflowError, RecursionError) as exc:
         return ToolResult(f"Invalid regex: {exc}", is_error=True)
     paths = (path,) if path.is_file() else _discover(workspace, path, sys.maxsize)
-    matches = _python_matches(workspace, paths, pattern, input)
+    matches = _python_matches(
+        workspace, paths, pattern, input, path if include_sensitive else None
+    )
     return _render(list(islice(matches, input.max_results + 1)), input.max_results)
 
 
@@ -195,6 +218,7 @@ def _python_matches(
     paths: Iterable[Path],
     pattern: re.Pattern[str],
     input: SearchTextInput,
+    approved_path: Path | None,
 ) -> Iterator[str]:
     for path in paths:
         relative = path.relative_to(workspace.root)
@@ -202,9 +226,14 @@ def _python_matches(
             continue
         if path.is_symlink() or path.is_junction():
             continue
+        resolved = _searchable_path(
+            workspace, relative, include_sensitive=path == approved_path
+        )
+        if resolved is None:
+            continue
         matches: list[str] = []
         try:
-            for number, text in enumerate(_text_lines(path), start=1):
+            for number, text in enumerate(_text_lines(resolved), start=1):
                 if len(matches) <= input.max_results and pattern.search(text):
                     excerpt, _ = truncate_for_model(text, _MAX_MATCH_COLUMNS)
                     excerpt = excerpt.replace("\n", " ")
@@ -214,10 +243,26 @@ def _python_matches(
         yield from matches
 
 
-def _is_text_file(workspace: Workspace, relative: Path) -> bool:
+def _searchable_path(
+    workspace: Workspace, relative: Path, *, include_sensitive: bool
+) -> Path | None:
     try:
         path = workspace.resolve(relative.as_posix())
     except ValueError:
+        return None
+    if not include_sensitive and (
+        is_sensitive_path(relative)
+        or is_sensitive_path(path.relative_to(workspace.root))
+    ):
+        return None
+    return path
+
+
+def _is_text_file(
+    workspace: Workspace, relative: Path, include_sensitive: bool
+) -> bool:
+    path = _searchable_path(workspace, relative, include_sensitive=include_sensitive)
+    if path is None:
         return False
     try:
         for _ in _text_lines(path):

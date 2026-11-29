@@ -1,6 +1,15 @@
-from typing import Any, Literal, Self
+from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+import asyncio
+from typing import TYPE_CHECKING, Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from coding_agent.agent import AgentIO, ToolCall, ToolResult
+from coding_agent.workspace import Workspace
+
+if TYPE_CHECKING:
+    from coding_agent.permissions import PermissionPolicy
 
 
 class _ToolInput(BaseModel):
@@ -81,3 +90,97 @@ def tool_definitions(include_edit: bool = True) -> list[dict[str, Any]]:
         for name, description, model in definitions
         if include_edit or name != "edit_file"
     ]
+
+
+class LocalTools:
+    def __init__(
+        self,
+        workspace: Workspace,
+        policy: PermissionPolicy,
+        io: AgentIO,
+        *,
+        allow_edit: bool = True,
+        cancel_event: asyncio.Event | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.policy = policy
+        self.io = io
+        self.allow_edit = allow_edit
+        self.cancel_event = cancel_event
+
+    async def execute(self, call: ToolCall) -> ToolResult:
+        # The tool modules import their input schemas from this package.
+        from coding_agent.permissions import ApprovalRequest
+        from coding_agent.tools.command import run_command
+        from coding_agent.tools.files import edit_file, list_files, read_file
+        from coding_agent.tools.search import search_text
+
+        match call.name:
+            case "list_files":
+                schema: type[_ToolInput] = ListFilesInput
+            case "read_file":
+                schema = ReadFileInput
+            case "search_text":
+                schema = SearchTextInput
+            case "edit_file":
+                schema = EditFileInput
+            case "run_command":
+                schema = RunCommandInput
+            case _:
+                return ToolResult("Unknown tool.", is_error=True)
+
+        try:
+            arguments = schema.model_validate_json(call.arguments_json)
+        except ValidationError as exc:
+            return ToolResult(
+                f"Invalid arguments for {call.name}.\n{exc.json(include_input=False, include_url=False)}",
+                is_error=True,
+            )
+
+        if call.name == "edit_file" and not self.allow_edit:
+            return ToolResult("File editing is disabled.", is_error=True)
+        decision = self.policy.check(call.name, arguments, workspace=self.workspace)
+        if decision == "deny":
+            return ToolResult(f"Permission denied for {call.name}.", is_error=True)
+        if decision == "ask":
+            match arguments:
+                case ReadFileInput(path=path):
+                    description = f"Read potentially sensitive file {path}?"
+                case SearchTextInput(path=path):
+                    description = f"Search potentially sensitive file {path}?"
+                case EditFileInput(path=path):
+                    description = f"Edit {path}?"
+                case RunCommandInput(command=command, cwd=cwd):
+                    try:
+                        directory = self.workspace.resolve(cwd)
+                    except (OSError, ValueError) as exc:
+                        return ToolResult(str(exc), is_error=True)
+                    description = f"Command: {command}\nWorking directory: {directory}"
+                    # Use the displayed directory even if an alias changes during approval.
+                    arguments.cwd = directory.relative_to(
+                        self.workspace.root
+                    ).as_posix()
+                case _:
+                    return ToolResult("Unsupported approval request.", is_error=True)
+            if not await self.io.approve(ApprovalRequest(call.name, description)):
+                return ToolResult(f"Approval declined for {call.name}.", is_error=True)
+
+        match arguments:
+            case ListFilesInput():
+                return await asyncio.to_thread(list_files, self.workspace, arguments)
+            case ReadFileInput():
+                return await asyncio.to_thread(read_file, self.workspace, arguments)
+            case SearchTextInput():
+                return await search_text(
+                    self.workspace,
+                    arguments,
+                    include_sensitive=self.policy.auto or decision == "ask",
+                )
+            case EditFileInput():
+                return await asyncio.to_thread(edit_file, self.workspace, arguments)
+            case RunCommandInput():
+                return await run_command(
+                    self.workspace, arguments, self.io.write_text, self.cancel_event
+                )
+            case _:
+                return ToolResult("Unknown tool arguments.", is_error=True)
