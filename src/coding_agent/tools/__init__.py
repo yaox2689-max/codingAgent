@@ -36,7 +36,11 @@ class EditFileInput(_ToolInput):
     path: str
     old_text: str
     new_text: str
-    expected_sha256: str | None = None
+    expected_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="Required for an existing file. Omit for creation.",
+    )
 
 
 class RunCommandInput(_ToolInput):
@@ -53,7 +57,10 @@ def tool_definitions(include_edit: bool = True) -> list[dict[str, Any]]:
         ("search_text", "Search workspace text for a pattern.", SearchTextInput),
         (
             "edit_file",
-            "Create a file or replace one exact match using its last read hash.",
+            (
+                "Create a file with empty old_text or replace one exact match using "
+                "the file's last read hash. Match the original line endings."
+            ),
             EditFileInput,
         ),
         (

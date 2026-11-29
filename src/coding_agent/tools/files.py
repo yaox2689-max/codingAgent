@@ -1,16 +1,20 @@
 import ast
 import codecs
+import difflib
 import hashlib
 import io
 import os
 import re
+import stat
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from itertools import islice
 from pathlib import Path
+from threading import Lock
 
 from coding_agent.agent import ToolResult
-from coding_agent.tools import ListFilesInput, ReadFileInput
+from coding_agent.tools import EditFileInput, ListFilesInput, ReadFileInput
 from coding_agent.workspace import Workspace
 
 _SKIP = {
@@ -30,6 +34,7 @@ _SKIP = {
 _READ_BYTES = 64 * 1024
 _READ_LINES = 400
 _BINARY_CONTROL = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
+_REPLACE_LOCK = Lock()
 
 
 def _scan(directory: Path, depth: int) -> Iterator[Path]:
@@ -154,3 +159,99 @@ def _read_text(stream: io.BufferedReader, input: ReadFileInput) -> ToolResult:
     truncated |= len(output) > space
     marker = f"Truncated: {str(truncated).lower()}\n"
     return ToolResult(header + marker + output[:space].decode("utf-8", errors="ignore"))
+
+
+def edit_file(workspace: Workspace, input: EditFileInput) -> ToolResult:
+    try:
+        path = workspace.resolve(input.path, for_write=True)
+        source = _edit_source(path)
+        if source is None:
+            if input.old_text or input.expected_sha256 is not None:
+                return ToolResult(
+                    "Creation requires empty old_text and an omitted expected_sha256.",
+                    is_error=True,
+                )
+            old_text = ""
+            new_text = input.new_text
+        else:
+            original, _ = source
+            if input.expected_sha256 is None:
+                return ToolResult(
+                    "Existing files require expected_sha256 from read_file.",
+                    is_error=True,
+                )
+            if hashlib.sha256(original).hexdigest() != input.expected_sha256.lower():
+                return ToolResult(
+                    "File changed. Re-read the file and retry.", is_error=True
+                )
+            if _BINARY_CONTROL.search(original):
+                return ToolResult("Binary file.", is_error=True)
+            old_text = original.decode("utf-8")
+            start = old_text.find(input.old_text)
+            if start < 0:
+                return ToolResult(
+                    f"No exact match. File excerpt:\n{old_text[:240]}", is_error=True
+                )
+            if old_text.find(input.old_text, start + 1) >= 0:
+                excerpt_start = max(0, start - 80)
+                excerpt = old_text[excerpt_start : excerpt_start + 240]
+                return ToolResult(
+                    f"Multiple exact matches. File excerpt:\n{excerpt}", is_error=True
+                )
+            end = start + len(input.old_text)
+            new_text = old_text[:start] + input.new_text + old_text[end:]
+
+        candidate = new_text.encode("utf-8")
+        relative = path.relative_to(workspace.root).as_posix()
+        before = "/dev/null" if source is None else f"a/{relative}"
+        diff = _edit_diff(old_text, new_text, before, f"b/{relative}")
+        digest = hashlib.sha256(candidate).hexdigest()
+
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(candidate)
+                stream.flush()
+            with _REPLACE_LOCK:
+                # Recheck after staging while excluding other replacements in this process.
+                if (
+                    workspace.resolve(input.path, for_write=True) != path
+                    or _edit_source(path) != source
+                ):
+                    return ToolResult(
+                        "File changed. Re-read the file and retry.", is_error=True
+                    )
+                if source is not None and os.name != "nt":
+                    temporary.chmod(source[1])
+                os.replace(temporary, path)
+                temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return ToolResult(f"SHA-256: {digest}\n{diff}", changed_files=(relative,))
+    except (OSError, ValueError) as exc:
+        return ToolResult(str(exc), is_error=True)
+
+
+def _edit_source(path: Path) -> tuple[bytes, int] | None:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise ValueError("Expected a regular file.")
+    return path.read_bytes(), stat.S_IMODE(mode)
+
+
+def _edit_diff(old_text: str, new_text: str, before: str, after: str) -> str:
+    lines = difflib.unified_diff(
+        io.StringIO(old_text).readlines(),
+        io.StringIO(new_text).readlines(),
+        before,
+        after,
+    )
+    return "".join(
+        line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+        for line in lines
+    )

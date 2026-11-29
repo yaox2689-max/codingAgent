@@ -1,13 +1,22 @@
 import hashlib
+import json
+import os
+import stat
 import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
+from fakes import FakeIO, FakeModel, assistant_turn
 from pydantic import ValidationError
 
+from coding_agent.agent import CodingAgent, ToolCall
 from coding_agent.tools import (
+    EditFileInput,
     ListFilesInput,
     ReadFileInput,
     RunCommandInput,
+    files,
     tool_definitions,
 )
 from coding_agent.tools.files import list_files, read_file
@@ -101,3 +110,207 @@ def test_tool_schemas_and_review_mode():
         RunCommandInput(command="pwd", purpose="inspect", timeout_seconds=901)
     with pytest.raises(ValidationError):
         ReadFileInput(path="f", start_line=3, end_line=2)
+
+
+def test_edit_creates_utf8_file(tmp_path):
+    target = tmp_path / "new.txt"
+    result = files.edit_file(
+        Workspace(tmp_path),
+        EditFileInput(path=target.name, old_text="", new_text="你好\n"),
+    )
+
+    assert not result.is_error
+    assert target.read_bytes() == "你好\n".encode()
+    assert result.changed_files == (target.name,)
+    assert "--- /dev/null\n+++ b/new.txt\n" in result.content
+    assert "+你好\n" in result.content
+
+
+def test_edit_replaces_unique_match_and_reports_diff_and_hash(tmp_path):
+    directory = tmp_path / "src"
+    directory.mkdir()
+    target = directory / "f.txt"
+    original = b"left\r\nbefore\r\nright"
+    expected = b"left\r\nafter\r\nright"
+    target.write_bytes(original)
+    target.chmod(0o640)
+    mode = stat.S_IMODE(target.stat().st_mode)
+
+    result = files.edit_file(
+        Workspace(tmp_path),
+        EditFileInput(
+            path="src/f.txt",
+            old_text="before",
+            new_text="after",
+            expected_sha256=hashlib.sha256(original).hexdigest(),
+        ),
+    )
+
+    assert not result.is_error
+    assert target.read_bytes() == expected
+    assert stat.S_IMODE(target.stat().st_mode) == mode
+    assert result.changed_files == ("src/f.txt",)
+    assert "--- a/src/f.txt\n+++ b/src/f.txt\n@@ " in result.content
+    assert "-before\r\n+after\r\n" in result.content
+    assert " right\n\\ No newline at end of file\n" in result.content
+    assert hashlib.sha256(expected).hexdigest() in result.content
+
+
+@pytest.mark.parametrize(
+    ("original", "old_text", "stale", "message", "excerpt"),
+    [
+        (b"actual\r\n", "missing", False, "no exact match", "actual"),
+        (b"word\nword\n", "word", False, "multiple exact matches", "word"),
+        (b"aaaa", "aaa", False, "multiple exact matches", "aaaa"),
+        (b"actual\r\n", "actual", True, "re-read", ""),
+    ],
+)
+def test_edit_rejects_unsafe_replacement(
+    tmp_path, original, old_text, stale, message, excerpt
+):
+    target = tmp_path / "f.txt"
+    target.write_bytes(original)
+    read_version = b"prior" if stale else original
+    result = files.edit_file(
+        Workspace(tmp_path),
+        EditFileInput(
+            path=target.name,
+            old_text=old_text,
+            new_text="replacement",
+            expected_sha256=hashlib.sha256(read_version).hexdigest(),
+        ),
+    )
+
+    assert result.is_error
+    assert message in result.content.lower()
+    assert excerpt in result.content
+    assert result.changed_files == ()
+    assert target.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize(
+    ("exists", "old_text", "sha256"),
+    [(True, "before", None), (False, "before", None), (False, "", "0" * 64)],
+)
+def test_edit_requires_creation_or_hash_preconditions(
+    tmp_path, exists, old_text, sha256
+):
+    target = tmp_path / "f.txt"
+    if exists:
+        target.write_bytes(b"before")
+
+    result = files.edit_file(
+        Workspace(tmp_path),
+        EditFileInput(
+            path=target.name,
+            old_text=old_text,
+            new_text="after",
+            expected_sha256=sha256,
+        ),
+    )
+
+    assert result.is_error
+    assert result.changed_files == ()
+    if exists:
+        assert target.read_bytes() == b"before"
+    else:
+        assert not target.exists()
+
+
+def test_edit_replace_failure_keeps_original_and_removes_temp_file(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "f.txt"
+    target.write_bytes(b"before")
+
+    def fail_replace(source, destination):
+        assert Path(destination) == target
+        staged = Path(source)
+        assert staged != target
+        assert staged.parent == target.parent
+        assert staged.read_bytes() == b"after"
+        assert target.read_bytes() == b"before"
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    result = files.edit_file(
+        Workspace(tmp_path),
+        EditFileInput(
+            path=target.name,
+            old_text="before",
+            new_text="after",
+            expected_sha256=hashlib.sha256(b"before").hexdigest(),
+        ),
+    )
+
+    assert result.is_error
+    assert "simulated replace failure" in result.content
+    assert result.changed_files == ()
+    assert target.read_bytes() == b"before"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("original", [None, b"before"])
+def test_edit_does_not_overwrite_newer_file(tmp_path, monkeypatch, original):
+    target = tmp_path / "f.txt"
+    if original is not None:
+        target.write_bytes(original)
+
+    make_temp = tempfile.NamedTemporaryFile
+
+    def change_target_then_make_temp(*args, **kwargs):
+        target.write_bytes(b"concurrent update")
+        return make_temp(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", change_target_then_make_temp)
+    result = files.edit_file(
+        Workspace(tmp_path),
+        EditFileInput(
+            path=target.name,
+            old_text="" if original is None else "before",
+            new_text="after",
+            expected_sha256=None
+            if original is None
+            else hashlib.sha256(original).hexdigest(),
+        ),
+    )
+
+    assert result.is_error
+    assert result.changed_files == ()
+    assert target.read_bytes() == b"concurrent update"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("invalid", "field"),
+    [
+        ({"new_text": 42}, "new_text"),
+        ({"expected_sha256": "invalid"}, "expected_sha256"),
+        ({"replace_all": True}, "replace_all"),
+    ],
+)
+async def test_edit_input_validation_is_visible_to_model(tmp_path, invalid, field):
+    workspace = Workspace(tmp_path)
+    arguments = {"path": "new.txt", "old_text": "", "new_text": "new", **invalid}
+    call = ToolCall("edit-1", "edit_file", json.dumps(arguments))
+    model = FakeModel(
+        [assistant_turn(tool_calls=(call,)), assistant_turn("Understood.")]
+    )
+    io = FakeIO()
+
+    async def execute_edit(call):
+        # Exercise the agent's error handling while the dispatcher is still pending.
+        input = EditFileInput.model_validate_json(call.arguments_json)
+        return files.edit_file(workspace, input)
+
+    await CodingAgent(model, io, tool_definitions(), execute_edit).run("Edit", "Task")
+
+    assert io.tool_results[0].is_error
+    assert not list(tmp_path.iterdir())
+    message = model.messages[1][-1]
+    assert message["role"] == "tool"
+    assert message["tool_call_id"] == call.id
+    assert "validation error" in message["content"].lower()
+    assert field in message["content"]
