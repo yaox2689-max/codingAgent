@@ -1,11 +1,12 @@
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Iterable
 from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
 import pytest_asyncio
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
-from openai.types.chat import ChatCompletion
+from openai.types.chat import ChatCompletionChunk
 
 from coding_agent.agent import AssistantTurn, ChatModel, ToolCall
 from coding_agent.deepseek import DeepSeekClient
@@ -26,31 +27,67 @@ async def sdk_call(
         yield sdk, create
 
 
-def completion(content: str | None, *, with_tool_call: bool = False) -> ChatCompletion:
-    message = {"role": "assistant", "content": content}
+class FakeStream:
+    def __init__(self, chunks: Iterable[ChatCompletionChunk]) -> None:
+        self._chunks = iter(chunks)
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._chunks)
+        except StopIteration as exc:
+            raise StopAsyncIteration from exc
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+_MISSING = object()
+
+
+def chunk(
+    *,
+    content: str | None | object = _MISSING,
+    tool_calls: list[dict] | object = _MISSING,
+    finish_reason: str | None = None,
+) -> ChatCompletionChunk:
+    delta = {"role": "assistant"}
+    if content is not _MISSING:
+        delta["content"] = content
+    if tool_calls is not _MISSING:
+        delta["tool_calls"] = tool_calls
+    return ChatCompletionChunk.model_validate(
+        {
+            "id": "chatcmpl-1",
+            "created": 1,
+            "model": "deepseek-flash",
+            "object": "chat.completion.chunk",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": finish_reason,
+                    "delta": delta,
+                }
+            ],
+        }
+    )
+
+
+def completion(content: str | None, *, with_tool_call: bool = False) -> FakeStream:
+    calls = _MISSING
     if with_tool_call:
-        message["tool_calls"] = [
+        calls = [
             {
+                "index": 0,
                 "id": "call-1",
                 "type": "function",
                 "function": {"name": "lookup", "arguments": '{ "path": "README.md" }'},
             }
         ]
-    return ChatCompletion.model_validate(
-        {
-            "id": "chatcmpl-1",
-            "created": 1,
-            "model": "deepseek-flash",
-            "object": "chat.completion",
-            "choices": [
-                {
-                    "index": 0,
-                    "finish_reason": "tool_calls" if with_tool_call else "stop",
-                    "message": message,
-                }
-            ],
-        }
-    )
+    return FakeStream([chunk(content=content, tool_calls=calls)])
 
 
 def status_error(status: int) -> APIStatusError:
@@ -81,8 +118,10 @@ async def test_complete_maps_request_and_preserves_tool_call(sdk_call, content):
         }
     ]
 
+    emitted = []
+
     async def on_text(text: str) -> None:
-        pytest.fail(f"Non-streaming completions should not call on_text with {text!r}")
+        emitted.append(text)
 
     turn = await model.complete(messages, tools, on_text=on_text)
 
@@ -90,9 +129,10 @@ async def test_complete_maps_request_and_preserves_tool_call(sdk_call, content):
         model="deepseek-flash",
         messages=messages,
         tools=tools,
-        stream=False,
+        stream=True,
         extra_body={"thinking": {"type": "disabled"}},
     )
+    assert emitted == ([content] if content else [])
     assert turn == AssistantTurn(
         message={
             "role": "assistant",
@@ -115,9 +155,7 @@ async def test_complete_maps_request_and_preserves_tool_call(sdk_call, content):
 
 async def test_complete_preserves_explicitly_empty_tool_calls(sdk_call):
     sdk, create = sdk_call
-    response = completion("Done.")
-    response.choices[0].message.tool_calls = []
-    create.return_value = response
+    create.return_value = FakeStream([chunk(content="Done.", tool_calls=[])])
     model = DeepSeekClient(API_KEY, sdk_client=sdk)
 
     turn = await model.complete([], [])
@@ -125,6 +163,97 @@ async def test_complete_preserves_explicitly_empty_tool_calls(sdk_call):
     assert turn == AssistantTurn(
         {"role": "assistant", "content": "Done.", "tool_calls": []}, "Done.", ()
     )
+
+
+async def test_stream_aggregates_text_and_tool_fragments_by_index(sdk_call):
+    sdk, create = sdk_call
+    stream = FakeStream(
+        [
+            chunk(content="I "),
+            chunk(
+                content="found ",
+                tool_calls=[
+                    {
+                        "index": 1,
+                        "id": "call-2",
+                        "type": "function",
+                        "function": {
+                            "name": "search_text",
+                            "arguments": '{"pattern":"',
+                        },
+                    }
+                ],
+            ),
+            chunk(
+                content="it.",
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"path":"',
+                        },
+                    }
+                ],
+            ),
+            chunk(
+                tool_calls=[
+                    {"index": 0, "function": {"arguments": 'app.py"}'}},
+                    {"index": 1, "function": {"arguments": 'bug"}'}},
+                ]
+            ),
+        ]
+    )
+    create.return_value = stream
+    emitted = []
+
+    async def on_text(text: str) -> None:
+        emitted.append(text)
+
+    turn = await DeepSeekClient(API_KEY, sdk_client=sdk).complete(
+        [], [], on_text=on_text
+    )
+
+    assert emitted == ["I ", "found ", "it."]
+    assert turn.text == "I found it."
+    assert turn.tool_calls == (
+        ToolCall("call-1", "read_file", '{"path":"app.py"}'),
+        ToolCall("call-2", "search_text", '{"pattern":"bug"}'),
+    )
+    assert stream.closed
+
+
+async def test_cancelling_completion_closes_stream(sdk_call):
+    sdk, create = sdk_call
+
+    class BlockingStream:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self.started.set()
+            await asyncio.Event().wait()
+            raise StopAsyncIteration
+
+        async def close(self) -> None:
+            self.closed = True
+
+    stream = BlockingStream()
+    create.return_value = stream
+    task = asyncio.create_task(DeepSeekClient(API_KEY, sdk_client=sdk).complete([], []))
+    await stream.started.wait()
+
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stream.closed
 
 
 async def test_complete_returns_success_on_third_attempt(sdk_call):

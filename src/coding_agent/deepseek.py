@@ -5,7 +5,7 @@ from typing import Any, cast
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 from openai.types.chat import (
-    ChatCompletion,
+    ChatCompletionChunk,
     ChatCompletionMessageParam,
     ChatCompletionToolUnionParam,
 )
@@ -54,13 +54,14 @@ class DeepSeekClient:
         attempt = 1
         while True:
             try:
-                completion = await self._sdk_client.chat.completions.create(
+                stream = await self._sdk_client.chat.completions.create(
                     model=self._model,
                     messages=cast(list[ChatCompletionMessageParam], messages),
                     tools=cast(list[ChatCompletionToolUnionParam], tools),
-                    stream=False,
+                    stream=True,
                     extra_body={"thinking": {"type": "disabled"}},
                 )
+                return await _stream_assistant_turn(stream, on_text)
             except APIStatusError as exc:
                 status = exc.status_code
                 retryable = status in _RETRYABLE_STATUS
@@ -73,8 +74,6 @@ class DeepSeekClient:
                     if isinstance(exc, APITimeoutError)
                     else "connection error"
                 )
-            else:
-                return _assistant_turn(completion)
 
             # Provider diagnostics may include credentials, so keep them out of the error chain.
             if not retryable or attempt == _MAX_ATTEMPTS:
@@ -83,16 +82,65 @@ class DeepSeekClient:
             attempt += 1
 
 
-def _assistant_turn(completion: ChatCompletion) -> AssistantTurn:
-    if not completion.choices:
-        raise DeepSeekError("DeepSeek returned no assistant choice.")
+async def _stream_assistant_turn(
+    stream: Any,
+    on_text: Callable[[str], Awaitable[None]] | None,
+) -> AssistantTurn:
+    text_parts: list[str] = []
+    tool_parts: dict[int, dict[str, str]] = {}
+    saw_tool_calls = False
+    try:
+        async for chunk in stream:
+            chunk = cast(ChatCompletionChunk, chunk)
+            for choice in chunk.choices:
+                if choice.index != 0:
+                    continue
+                delta = choice.delta
+                if delta.content:
+                    text_parts.append(delta.content)
+                    if on_text is not None:
+                        await on_text(delta.content)
+                if "tool_calls" in delta.model_fields_set:
+                    saw_tool_calls = True
+                for call in delta.tool_calls or ():
+                    parts = tool_parts.setdefault(
+                        call.index,
+                        {"id": "", "type": "", "name": "", "arguments": ""},
+                    )
+                    if call.id:
+                        parts["id"] += call.id
+                    if call.type:
+                        parts["type"] += call.type
+                    if call.function is not None:
+                        if call.function.name:
+                            parts["name"] += call.function.name
+                        if call.function.arguments:
+                            parts["arguments"] += call.function.arguments
+    finally:
+        await asyncio.shield(stream.close())
 
-    message = completion.choices[0].message
     calls: list[ToolCall] = []
-    for call in message.tool_calls or ():
-        if call.type != "function":
+    message_calls: list[dict[str, Any]] = []
+    for index in sorted(tool_parts):
+        parts = tool_parts[index]
+        if parts["type"] not in {"", "function"}:
             raise DeepSeekError("DeepSeek returned an unsupported tool call type.")
-        calls.append(ToolCall(call.id, call.function.name, call.function.arguments))
-    return AssistantTurn(
-        message.model_dump(exclude_unset=True), message.content or "", tuple(calls)
-    )
+        if not parts["id"] or not parts["name"]:
+            raise DeepSeekError("DeepSeek returned an incomplete tool call.")
+        calls.append(ToolCall(parts["id"], parts["name"], parts["arguments"]))
+        message_calls.append(
+            {
+                "id": parts["id"],
+                "type": "function",
+                "function": {
+                    "name": parts["name"],
+                    "arguments": parts["arguments"],
+                },
+            }
+        )
+
+    text = "".join(text_parts)
+    message: dict[str, Any] = {"role": "assistant", "content": text or None}
+    if saw_tool_calls:
+        message["tool_calls"] = message_calls
+    return AssistantTurn(message, text, tuple(calls))

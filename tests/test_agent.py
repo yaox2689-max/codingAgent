@@ -278,3 +278,20 @@ async def test_workspace_summary_is_inserted_before_task_when_provided():
         {"role": "user", "content": "Workspace: C:/project"},
         {"role": "user", "content": "Change the app."},
     ]
+
+
+async def test_streamed_assistant_text_is_not_printed_twice():
+    class StreamingModel:
+        async def complete(self, messages, tools, on_text=None):
+            assert on_text is not None
+            await on_text("Hel")
+            await on_text("lo")
+            return assistant_turn("Hello")
+
+    io = FakeIO()
+    agent = CodingAgent(StreamingModel(), io, [], ScriptedExecutor([]))
+
+    result = await agent.run("Say hello.", "Be concise.")
+
+    assert result.text == "Hello"
+    assert io.texts == ["Hel", "lo"]

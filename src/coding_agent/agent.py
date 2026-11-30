@@ -109,7 +109,16 @@ class CodingAgent:
             )
         )
         for _ in range(self.max_steps):
-            turn = await self.model.complete(state.messages, self.tool_definitions)
+            streamed = False
+
+            async def on_text(text: str) -> None:
+                nonlocal streamed
+                streamed = True
+                await self.io.write_text(text)
+
+            turn = await self.model.complete(
+                state.messages, self.tool_definitions, on_text=on_text
+            )
             state.messages.append(turn.message)
             if not turn.tool_calls:
                 if state.changed_files and state.verification_command is None:
@@ -119,7 +128,7 @@ class CodingAgent:
                         )
                         state.verification_reminders += 1
                         continue
-                    if turn.text:
+                    if turn.text and not streamed:
                         await self.io.write_text(turn.text)
                     return AgentResult(
                         text=turn.text,
@@ -127,7 +136,7 @@ class CodingAgent:
                         changed_files=tuple(sorted(state.changed_files)),
                         verification_command=None,
                     )
-                if turn.text:
+                if turn.text and not streamed:
                     await self.io.write_text(turn.text)
                 return AgentResult(
                     text=turn.text,
@@ -136,7 +145,7 @@ class CodingAgent:
                     verification_command=state.verification_command,
                 )
 
-            if turn.text:
+            if turn.text and not streamed:
                 await self.io.write_text(turn.text)
 
             for call in turn.tool_calls:
