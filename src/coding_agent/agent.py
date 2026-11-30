@@ -2,6 +2,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from coding_agent.context import initial_messages
+
+_VERIFICATION_REMINDER = (
+    "You changed files but have not successfully verified the latest changes. "
+    "Run the most relevant tests, lint, build, or other check now. If no useful "
+    "verification is possible, explain why in the final answer."
+)
+
 
 @dataclass(frozen=True)
 class ToolCall:
@@ -56,6 +64,7 @@ class AgentState:
     verification_command: str | None = None
     last_call: tuple[str, str] | None = None
     consecutive_calls: int = 0
+    verification_reminders: int = 0
 
     def is_repeated_call(self, call: ToolCall) -> bool:
         call_key = (call.name, call.arguments_json)
@@ -82,27 +91,53 @@ class CodingAgent:
         self.execute_tool = execute_tool
         self.max_steps = max_steps
 
-    async def run(self, task: str, system_prompt: str) -> AgentResult:
+    async def run(
+        self,
+        task: str,
+        system_prompt: str,
+        *,
+        workspace_summary: str | None = None,
+    ) -> AgentResult:
         state = AgentState(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": task},
-            ]
+            messages=(
+                initial_messages(system_prompt, workspace_summary, task)
+                if workspace_summary is not None
+                else [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": task},
+                ]
+            )
         )
         for _ in range(self.max_steps):
             turn = await self.model.complete(state.messages, self.tool_definitions)
             state.messages.append(turn.message)
-            if turn.text:
-                await self.io.write_text(turn.text)
             if not turn.tool_calls:
+                if state.changed_files and state.verification_command is None:
+                    if state.verification_reminders < 2:
+                        state.messages.append(
+                            {"role": "user", "content": _VERIFICATION_REMINDER}
+                        )
+                        state.verification_reminders += 1
+                        continue
+                    if turn.text:
+                        await self.io.write_text(turn.text)
+                    return AgentResult(
+                        text=turn.text,
+                        status="unverified",
+                        changed_files=tuple(sorted(state.changed_files)),
+                        verification_command=None,
+                    )
+                if turn.text:
+                    await self.io.write_text(turn.text)
                 return AgentResult(
                     text=turn.text,
-                    status="unverified"
-                    if state.changed_files and state.verification_command is None
-                    else "verified",
+                    status="verified",
                     changed_files=tuple(sorted(state.changed_files)),
                     verification_command=state.verification_command,
                 )
+
+            if turn.text:
+                await self.io.write_text(turn.text)
 
             for call in turn.tool_calls:
                 await self.io.show_tool_call(call)
@@ -124,8 +159,10 @@ class CodingAgent:
                 if result.changed_files:
                     state.changed_files.update(result.changed_files)
                     state.verification_command = None
+                    state.verification_reminders = 0
                 if not result.is_error and result.verification_command is not None:
                     state.verification_command = result.verification_command
+                    state.verification_reminders = 0
                 await self.io.show_tool_result(result)
 
         return AgentResult(

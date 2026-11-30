@@ -151,3 +151,130 @@ async def test_running_out_of_model_steps_returns_failed():
     assert result.status == "failed"
     assert len(model.messages) == 1
     assert executor.calls == [call]
+
+
+async def test_edit_without_verification_gets_two_reminders_then_finishes_unverified():
+    edit = ToolCall("edit-1", "edit_file", "{}")
+    model = FakeModel(
+        [
+            assistant_turn(tool_calls=(edit,)),
+            assistant_turn("Finished once."),
+            assistant_turn("Finished twice."),
+            assistant_turn("Cannot verify."),
+        ]
+    )
+    agent = CodingAgent(
+        model,
+        FakeIO(),
+        [],
+        ScriptedExecutor([ToolResult("edited", changed_files=("app.py",))]),
+    )
+
+    result = await agent.run("Change the app.", "Be careful.")
+
+    assert result == AgentResult("Cannot verify.", "unverified", ("app.py",), None)
+    reminders = [
+        message
+        for message in model.messages[-1]
+        if message.get("role") == "user"
+        and "verification" in str(message.get("content", "")).lower()
+    ]
+    assert len(reminders) == 2
+
+
+async def test_failed_verification_does_not_clear_dirty_state():
+    edit = ToolCall("edit-1", "edit_file", "{}")
+    verify = ToolCall("verify-1", "run_command", "{}")
+    model = FakeModel(
+        [
+            assistant_turn(tool_calls=(edit,)),
+            assistant_turn(tool_calls=(verify,)),
+            assistant_turn("Tests failed."),
+            assistant_turn("Still failed."),
+            assistant_turn("Stopping."),
+        ]
+    )
+    executor = ScriptedExecutor(
+        [
+            ToolResult("edited", changed_files=("app.py",)),
+            ToolResult("1 failed", is_error=True),
+        ]
+    )
+    agent = CodingAgent(model, FakeIO(), [], executor)
+
+    result = await agent.run("Fix the app.", "Be careful.")
+
+    assert result.status == "unverified"
+    assert result.verification_command is None
+
+
+async def test_successful_verification_after_latest_edit_finishes_verified():
+    edit = ToolCall("edit-1", "edit_file", "{}")
+    verify = ToolCall("verify-1", "run_command", "{}")
+    model = FakeModel(
+        [
+            assistant_turn(tool_calls=(edit,)),
+            assistant_turn(tool_calls=(verify,)),
+            assistant_turn("All checks pass."),
+        ]
+    )
+    executor = ScriptedExecutor(
+        [
+            ToolResult("edited", changed_files=("app.py",)),
+            ToolResult("1 passed", verification_command="pytest -q"),
+        ]
+    )
+    agent = CodingAgent(model, FakeIO(), [], executor)
+
+    result = await agent.run("Fix the app.", "Be careful.")
+
+    assert result == AgentResult(
+        "All checks pass.", "verified", ("app.py",), "pytest -q"
+    )
+
+
+async def test_edit_after_successful_verification_makes_result_dirty_again():
+    first_edit = ToolCall("edit-1", "edit_file", "{}")
+    verify = ToolCall("verify-1", "run_command", "{}")
+    second_edit = ToolCall("edit-2", "edit_file", '{"path":"other.py"}')
+    model = FakeModel(
+        [
+            assistant_turn(tool_calls=(first_edit,)),
+            assistant_turn(tool_calls=(verify,)),
+            assistant_turn(tool_calls=(second_edit,)),
+            assistant_turn("Done."),
+            assistant_turn("Done again."),
+            assistant_turn("Unverified final edit."),
+        ]
+    )
+    executor = ScriptedExecutor(
+        [
+            ToolResult("edited", changed_files=("app.py",)),
+            ToolResult("passed", verification_command="pytest -q"),
+            ToolResult("edited", changed_files=("other.py",)),
+        ]
+    )
+    agent = CodingAgent(model, FakeIO(), [], executor)
+
+    result = await agent.run("Fix both files.", "Be careful.")
+
+    assert result.status == "unverified"
+    assert result.changed_files == ("app.py", "other.py")
+    assert result.verification_command is None
+
+
+async def test_workspace_summary_is_inserted_before_task_when_provided():
+    model = FakeModel([assistant_turn("Ready.")])
+    agent = CodingAgent(model, FakeIO(), [], ScriptedExecutor([]))
+
+    await agent.run(
+        "Change the app.",
+        "Be careful.",
+        workspace_summary="Workspace: C:/project",
+    )
+
+    assert model.messages[0] == [
+        {"role": "system", "content": "Be careful."},
+        {"role": "user", "content": "Workspace: C:/project"},
+        {"role": "user", "content": "Change the app."},
+    ]
