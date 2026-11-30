@@ -14,6 +14,7 @@ from pathlib import Path
 from threading import Lock
 
 from coding_agent.agent import ToolResult
+from coding_agent.context import truncate_utf8_for_model
 from coding_agent.tools import EditFileInput, ListFilesInput, ReadFileInput
 from coding_agent.workspace import Workspace
 
@@ -34,6 +35,7 @@ _SKIP = {
 _READ_BYTES = 64 * 1024
 _READ_LINES = 400
 _BINARY_CONTROL = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
+_EDIT_RESULT_LIMIT = 64 * 1024
 _REPLACE_LOCK = Lock()
 
 
@@ -233,7 +235,10 @@ def edit_file(workspace: Workspace, input: EditFileInput) -> ToolResult:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-        return ToolResult(f"SHA-256: {digest}\n{diff}", changed_files=(relative,))
+        output, _ = truncate_utf8_for_model(
+            f"SHA-256: {digest}\n{diff}", _EDIT_RESULT_LIMIT
+        )
+        return ToolResult(output, changed_files=(relative,))
     except (OSError, ValueError) as exc:
         return ToolResult(str(exc), is_error=True)
 

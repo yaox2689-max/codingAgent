@@ -249,6 +249,21 @@ async def test_terminal_io_treats_all_choice_as_decline_for_commands():
     assert approved is False
 
 
+@pytest.mark.asyncio
+async def test_terminal_io_preserves_stream_fragments_without_extra_newlines():
+    output = io.StringIO()
+    terminal = TerminalIO(
+        PermissionPolicy(),
+        console=Console(file=output, force_terminal=False, color_system=None),
+    )
+
+    await terminal.write_text("Hel")
+    await terminal.write_text("lo")
+    terminal.finish_output()
+
+    assert output.getvalue() == "Hello\n"
+
+
 def test_installed_console_script_displays_help():
     result = subprocess.run(
         ["coding-agent", "--help"], capture_output=True, text=True, check=False

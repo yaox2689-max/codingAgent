@@ -160,10 +160,16 @@ class LocalTools:
             if not await self.io.approve(ApprovalRequest(call.name, description)):
                 return ToolResult(f"Approval declined for {call.name}.", is_error=True)
 
-        if isinstance(arguments, (ReadFileInput, SearchTextInput)):
+        if isinstance(arguments, (ReadFileInput, SearchTextInput, EditFileInput)):
             if decision == "ask":
                 try:
-                    if self.workspace.resolve(arguments.path) != target:
+                    if (
+                        self.workspace.resolve(
+                            arguments.path,
+                            for_write=isinstance(arguments, EditFileInput),
+                        )
+                        != target
+                    ):
                         raise ValueError(
                             "Path resolved to a different target during approval."
                         )

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -270,3 +271,42 @@ async def test_approval_cannot_follow_a_retargeted_alias(tmp_path, tool_name):
     assert result.is_error
     assert "value=replacement" not in result.content
     assert "value=initial" not in result.content
+
+
+@pytest.mark.asyncio
+async def test_edit_approval_cannot_follow_a_retargeted_alias(tmp_path):
+    initial = tmp_path / "initial"
+    replacement = tmp_path / "replacement"
+    initial.mkdir()
+    replacement.mkdir()
+    content = b"value=shared\n"
+    (initial / "settings.txt").write_bytes(content)
+    (replacement / "settings.txt").write_bytes(content)
+    alias = tmp_path / "alias"
+    _link_directory(alias, initial)
+
+    class RetargetOnApproval(FakeIO):
+        async def approve(self, request: ApprovalRequest) -> bool:
+            if os.name == "nt":
+                alias.rmdir()
+            else:
+                alias.unlink()
+            _link_directory(alias, replacement)
+            return await super().approve(request)
+
+    io = RetargetOnApproval()
+    tools = LocalTools(Workspace(tmp_path), PermissionPolicy(), io)
+
+    result = await tools.execute(
+        _call(
+            "edit_file",
+            path="alias/settings.txt",
+            old_text="value=shared",
+            new_text="value=changed",
+            expected_sha256=hashlib.sha256(content).hexdigest(),
+        )
+    )
+
+    assert result.is_error
+    assert (initial / "settings.txt").read_bytes() == content
+    assert (replacement / "settings.txt").read_bytes() == content

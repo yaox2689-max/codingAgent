@@ -3,6 +3,7 @@ import subprocess
 
 import pytest
 
+from coding_agent import workspace as workspace_module
 from coding_agent.workspace import Workspace
 
 
@@ -19,6 +20,20 @@ def test_resolve_existing_and_new_files(tmp_path):
             workspace.resolve(invalid)
     with pytest.raises((ValueError, OSError)):
         workspace.resolve("missing/new.py", for_write=True)
+
+
+def test_resolve_prefers_os_path_reserved_check_when_available(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        workspace_module.os.path,
+        "isreserved",
+        lambda name: name.casefold() == "blocked.txt",
+        raising=False,
+    )
+    workspace = Workspace(tmp_path)
+
+    assert workspace.resolve("normal.txt", for_write=True) == tmp_path / "normal.txt"
+    with pytest.raises(ValueError):
+        workspace.resolve("blocked.txt", for_write=True)
 
 
 @pytest.mark.parametrize("name", [".git", ".git/config", "repo/.GIT/refs/head"])

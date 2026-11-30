@@ -3,7 +3,13 @@ from collections.abc import Awaitable, Callable
 from random import uniform
 from typing import Any, cast
 
-from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+)
 from openai.types.chat import (
     ChatCompletionChunk,
     ChatCompletionMessageParam,
@@ -54,13 +60,21 @@ class DeepSeekClient:
         attempt = 1
         while True:
             try:
-                stream = await self._sdk_client.chat.completions.create(
-                    model=self._model,
-                    messages=cast(list[ChatCompletionMessageParam], messages),
-                    tools=cast(list[ChatCompletionToolUnionParam], tools),
-                    stream=True,
-                    extra_body={"thinking": {"type": "disabled"}},
-                )
+                if tools:
+                    stream = await self._sdk_client.chat.completions.create(
+                        model=self._model,
+                        messages=cast(list[ChatCompletionMessageParam], messages),
+                        tools=cast(list[ChatCompletionToolUnionParam], tools),
+                        stream=True,
+                        extra_body={"thinking": {"type": "disabled"}},
+                    )
+                else:
+                    stream = await self._sdk_client.chat.completions.create(
+                        model=self._model,
+                        messages=cast(list[ChatCompletionMessageParam], messages),
+                        stream=True,
+                        extra_body={"thinking": {"type": "disabled"}},
+                    )
                 return await _stream_assistant_turn(stream, on_text)
             except APIStatusError as exc:
                 status = exc.status_code
@@ -74,6 +88,9 @@ class DeepSeekClient:
                     if isinstance(exc, APITimeoutError)
                     else "connection error"
                 )
+            except APIError:
+                retryable = False
+                failure = "stream error"
 
             # Provider diagnostics may include credentials, so keep them out of the error chain.
             if not retryable or attempt == _MAX_ATTEMPTS:
@@ -89,6 +106,7 @@ async def _stream_assistant_turn(
     text_parts: list[str] = []
     tool_parts: dict[int, dict[str, str]] = {}
     saw_tool_calls = False
+    finish_reason: str | None = None
     try:
         async for chunk in stream:
             chunk = cast(ChatCompletionChunk, chunk)
@@ -96,6 +114,8 @@ async def _stream_assistant_turn(
                 if choice.index != 0:
                     continue
                 delta = choice.delta
+                if choice.finish_reason is not None:
+                    finish_reason = choice.finish_reason
                 if delta.content:
                     text_parts.append(delta.content)
                     if on_text is not None:
@@ -118,6 +138,15 @@ async def _stream_assistant_turn(
                             parts["arguments"] += call.function.arguments
     finally:
         await asyncio.shield(stream.close())
+
+    if finish_reason is None:
+        raise DeepSeekError("DeepSeek returned an incomplete streamed response.")
+    if finish_reason == "length":
+        raise DeepSeekError("DeepSeek response was truncated by the provider.")
+    if finish_reason not in {"stop", "tool_calls"}:
+        raise DeepSeekError(
+            f"DeepSeek response ended unexpectedly ({finish_reason})."
+        )
 
     calls: list[ToolCall] = []
     message_calls: list[dict[str, Any]] = []

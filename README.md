@@ -58,8 +58,12 @@ uv run coding-agent review --base main
 ```
 
 Review 复用同一个 Agent Loop，但不会向模型暴露 `edit_file`，执行器也会拒绝模型
-凭空生成的编辑调用。模型仍可读取、搜索，并在逐次获得用户批准后运行测试。测试
-可能生成被 Git 忽略的 `.pytest_cache`、`__pycache__` 等临时文件。
+凭空生成的编辑调用。默认 review 仍可读取、搜索，并在逐次获得用户批准后运行测试。
+测试可能生成被 Git 忽略的 `.pytest_cache`、`__pycache__` 等临时文件。
+
+`--staged` 和 `--base` 的 Git diff 是唯一权威版本，因此不会暴露读取、搜索或命令工具，
+避免后续证据意外来自不同的脏工作树。敏感文件名会保留在范围摘要中，但内容不会进入
+初始模型请求；默认 review 如需读取该文件，仍必须通过敏感读取审批。
 
 非 Git 目录会进入 whole-workspace review；此时没有 diff，Agent 使用读取和搜索工具
 检查工作区。
@@ -85,8 +89,9 @@ Review 复用同一个 Agent Loop，但不会向模型暴露 `edit_file`，执�
 ```
 
 文件发生变化后，Agent 会要求运行相关测试、lint 或 build。只有最新编辑之后的验证
-命令成功，结果才标记为 verified；否则最多提醒两次后以 unverified 结束。连续三次
-完全相同的工具调用会被阻止，整个任务默认最多 30 个模型步骤。
+命令成功，结果才标记为 verified。由于普通 shell 命令也可能修改工作区，执行命令后
+同样需要一次成功验证；否则最多提醒两次后以 unverified 结束。连续三次完全相同的
+工具调用会被阻止，整个任务默认最多 30 个模型步骤。
 
 ## 开发与验证
 

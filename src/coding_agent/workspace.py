@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 
@@ -14,7 +15,7 @@ class Workspace:
             part == ".."
             or part.endswith((" ", "."))
             or ":" in part
-            or Path(part).is_reserved()
+            or _is_reserved(part)
             for part in path.parts
         ):
             raise ValueError(
@@ -67,3 +68,11 @@ class Workspace:
         except (OSError, subprocess.TimeoutExpired):
             pass
         return f"Workspace: {self.root}\nTop level: {listing}\nGit status: {git}"
+
+
+def _is_reserved(part: str) -> bool:
+    checker = getattr(os.path, "isreserved", None)
+    if checker is not None:
+        return bool(checker(part))
+    legacy = getattr(Path(part), "is_reserved", None)
+    return bool(legacy and legacy())

@@ -5,7 +5,13 @@ from unittest.mock import AsyncMock
 import httpx2
 import pytest
 import pytest_asyncio
-from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+)
 from openai.types.chat import ChatCompletionChunk
 
 from coding_agent.agent import AssistantTurn, ChatModel, ToolCall
@@ -87,7 +93,10 @@ def completion(content: str | None, *, with_tool_call: bool = False) -> FakeStre
                 "function": {"name": "lookup", "arguments": '{ "path": "README.md" }'},
             }
         ]
-    return FakeStream([chunk(content=content, tool_calls=calls)])
+    reason = "tool_calls" if with_tool_call else "stop"
+    return FakeStream(
+        [chunk(content=content, tool_calls=calls), chunk(finish_reason=reason)]
+    )
 
 
 def status_error(status: int) -> APIStatusError:
@@ -155,7 +164,9 @@ async def test_complete_maps_request_and_preserves_tool_call(sdk_call, content):
 
 async def test_complete_preserves_explicitly_empty_tool_calls(sdk_call):
     sdk, create = sdk_call
-    create.return_value = FakeStream([chunk(content="Done.", tool_calls=[])])
+    create.return_value = FakeStream(
+        [chunk(content="Done.", tool_calls=[]), chunk(finish_reason="stop")]
+    )
     model = DeepSeekClient(API_KEY, sdk_client=sdk)
 
     turn = await model.complete([], [])
@@ -204,6 +215,7 @@ async def test_stream_aggregates_text_and_tool_fragments_by_index(sdk_call):
                     {"index": 1, "function": {"arguments": 'bug"}'}},
                 ]
             ),
+            chunk(finish_reason="tool_calls"),
         ]
     )
     create.return_value = stream
@@ -254,6 +266,72 @@ async def test_cancelling_completion_closes_stream(sdk_call):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert stream.closed
+
+
+async def test_stream_without_terminal_finish_reason_is_rejected(sdk_call):
+    sdk, create = sdk_call
+    create.return_value = FakeStream([chunk(content="partial")])
+
+    with pytest.raises(RuntimeError, match="incomplete"):
+        await DeepSeekClient(API_KEY, sdk_client=sdk).complete([], [])
+
+
+async def test_length_limited_stream_is_rejected(sdk_call):
+    sdk, create = sdk_call
+    create.return_value = FakeStream(
+        [chunk(content="partial"), chunk(finish_reason="length")]
+    )
+
+    with pytest.raises(RuntimeError, match="truncated"):
+        await DeepSeekClient(API_KEY, sdk_client=sdk).complete([], [])
+
+
+async def test_sse_api_error_is_sanitized_after_partial_text(sdk_call):
+    sdk, create = sdk_call
+
+    class FailingStream:
+        def __init__(self) -> None:
+            self.index = 0
+            self.closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self.index += 1
+            if self.index == 1:
+                return chunk(content="partial")
+            raise APIError(
+                f"stream diagnostic containing {API_KEY}", REQUEST, body=None
+            )
+
+        async def close(self) -> None:
+            self.closed = True
+
+    stream = FailingStream()
+    create.return_value = stream
+    emitted = []
+
+    async def on_text(text: str) -> None:
+        emitted.append(text)
+
+    with pytest.raises(RuntimeError, match="stream error") as exc_info:
+        await DeepSeekClient(API_KEY, sdk_client=sdk).complete(
+            [], [], on_text=on_text
+        )
+
+    assert emitted == ["partial"]
+    assert API_KEY not in str(exc_info.value)
+    assert stream.closed
+
+
+async def test_empty_tool_list_is_omitted_from_provider_request(sdk_call):
+    sdk, create = sdk_call
+    create.return_value = completion("Done.")
+
+    await DeepSeekClient(API_KEY, sdk_client=sdk).complete([], [])
+
+    assert "tools" not in create.await_args.kwargs
 
 
 async def test_complete_returns_success_on_third_attempt(sdk_call):

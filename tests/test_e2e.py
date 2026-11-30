@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -263,9 +264,24 @@ async def test_live_deepseek_builds_and_verifies_one_function_project(tmp_path):
     agent = CodingAgent(model, io, tool_definitions(), tools.execute, max_steps=20)
 
     result = await agent.run(
-        "Create a Python function answer() returning 42, add a pytest, and run it.",
+        "Create answer.py with answer() returning 42, create test_answer.py, and run pytest.",
         development_prompt(),
         workspace_summary=workspace.summary(),
     )
 
     assert result.status == "verified"
+    assert result.verification_command is not None
+    assert {"answer.py", "test_answer.py"}.issubset(result.changed_files)
+    assert "def answer" in (tmp_path / "answer.py").read_text(encoding="utf-8")
+    completed = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "pytest", "-q"],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout

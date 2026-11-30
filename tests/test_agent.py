@@ -172,7 +172,9 @@ async def test_edit_without_verification_gets_two_reminders_then_finishes_unveri
 
     result = await agent.run("Change the app.", "Be careful.")
 
-    assert result == AgentResult("Cannot verify.", "unverified", ("app.py",), None)
+    assert result.status == "unverified"
+    assert result.changed_files == ("app.py",)
+    assert "could not be verified" in result.text.lower()
     reminders = [
         message
         for message in model.messages[-1]
@@ -295,3 +297,60 @@ async def test_streamed_assistant_text_is_not_printed_twice():
 
     assert result.text == "Hello"
     assert io.texts == ["Hel", "lo"]
+
+
+async def test_shell_only_change_requires_later_verification():
+    command = ToolCall("command-1", "run_command", "{}")
+    model = FakeModel(
+        [
+            assistant_turn(tool_calls=(command,)),
+            assistant_turn("Generated the project."),
+            assistant_turn("It is complete."),
+            assistant_turn("Stopping now."),
+        ]
+    )
+    executor = ScriptedExecutor(
+        [ToolResult("generated files", workspace_may_have_changed=True)]
+    )
+    agent = CodingAgent(model, FakeIO(), [], executor)
+
+    result = await agent.run("Generate a project.", "Be careful.")
+
+    assert result.status == "unverified"
+    assert result.verification_command is None
+    assert "could not be verified" in result.text.lower()
+
+
+async def test_streamed_completion_claims_are_hidden_until_verification_gate_accepts():
+    edit = ToolCall("edit-1", "edit_file", "{}")
+    turns = iter(
+        [
+            assistant_turn(tool_calls=(edit,)),
+            assistant_turn("All tests passed."),
+            assistant_turn("The fix is verified."),
+            assistant_turn("Everything succeeded."),
+        ]
+    )
+
+    class StreamingModel:
+        async def complete(self, messages, tools, on_text=None):
+            turn = next(turns)
+            if turn.text:
+                assert on_text is not None
+                await on_text(turn.text)
+            return turn
+
+    io = FakeIO()
+    agent = CodingAgent(
+        StreamingModel(),
+        io,
+        [],
+        ScriptedExecutor([ToolResult("edited", changed_files=("app.py",))]),
+    )
+
+    result = await agent.run("Fix the app.", "Be careful.")
+
+    assert result.status == "unverified"
+    assert result.text in io.texts
+    assert all("pass" not in text.lower() for text in io.texts)
+    assert all("succeed" not in text.lower() for text in io.texts)

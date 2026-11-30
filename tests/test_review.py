@@ -112,6 +112,98 @@ def test_non_git_review_selects_whole_workspace_without_inventing_diff(tmp_path)
     assert "no diff" in scope.lower()
 
 
+def test_default_review_redacts_untracked_sensitive_file_before_prompt(tmp_path):
+    workspace = _repository(tmp_path)
+    marker = "DEFAULT_REVIEW_SECRET_MARKER"
+    (tmp_path / ".env").write_text(f"TOKEN={marker}\n", encoding="utf-8")
+
+    prompt = review_prompt(
+        collect_review_scope(workspace, staged=False, base=None)
+    )
+
+    assert marker not in prompt
+    assert ".env" in prompt
+    assert "sensitive" in prompt.lower()
+
+
+def test_staged_review_redacts_sensitive_tracked_diff_before_prompt(tmp_path):
+    workspace = _repository(tmp_path)
+    target = tmp_path / "credentials.json"
+    target.write_text('{"token":"base"}\n', encoding="utf-8")
+    _git(tmp_path, "add", "credentials.json")
+    _git(tmp_path, "commit", "-qm", "add credentials")
+    marker = "STAGED_REVIEW_SECRET_MARKER"
+    target.write_text(f'{{"token":"{marker}"}}\n', encoding="utf-8")
+    _git(tmp_path, "add", "credentials.json")
+
+    prompt = review_prompt(collect_review_scope(workspace, staged=True, base=None))
+
+    assert marker not in prompt
+    assert "credentials.json" in prompt
+    assert "sensitive" in prompt.lower()
+
+
+def test_base_review_redacts_sensitive_committed_diff_before_prompt(tmp_path):
+    workspace = _repository(tmp_path)
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    marker = "BASE_REVIEW_SECRET_MARKER"
+    (tmp_path / "credentials.json").write_text(
+        f'{{"token":"{marker}"}}\n', encoding="utf-8"
+    )
+    _git(tmp_path, "add", "credentials.json")
+    _git(tmp_path, "commit", "-qm", "add credentials")
+
+    prompt = review_prompt(collect_review_scope(workspace, staged=False, base=base))
+
+    assert marker not in prompt
+    assert "credentials.json" in prompt
+    assert "sensitive" in prompt.lower()
+
+
+def test_review_redacts_both_sides_when_sensitive_file_is_renamed(tmp_path):
+    workspace = _repository(tmp_path)
+    marker = "RENAMED_REVIEW_SECRET_MARKER"
+    source = tmp_path / ".env"
+    source.write_text(f"TOKEN={marker}\n", encoding="utf-8")
+    _git(tmp_path, "add", ".env")
+    _git(tmp_path, "commit", "-qm", "add environment file")
+    _git(tmp_path, "mv", ".env", "config.txt")
+
+    prompt = review_prompt(
+        collect_review_scope(workspace, staged=False, base=None)
+    )
+
+    assert marker not in prompt
+    assert ".env" in prompt and "config.txt" in prompt
+
+
+def test_staged_scope_uses_index_when_same_file_has_unstaged_fix(tmp_path):
+    workspace = _repository(tmp_path)
+    target = tmp_path / "staged.py"
+    target.write_text("value = 'staged defect marker'\n", encoding="utf-8")
+    _git(tmp_path, "add", "staged.py")
+    target.write_text("value = 'unstaged fix marker'\n", encoding="utf-8")
+
+    scope = collect_review_scope(workspace, staged=True, base=None)
+
+    assert "staged defect marker" in scope
+    assert "unstaged fix marker" not in scope
+
+
+def test_review_scope_bounds_large_tracked_diff(tmp_path):
+    workspace = _repository(tmp_path)
+    target = tmp_path / "large.txt"
+    target.write_text("a" * 200_000 + "\n", encoding="utf-8")
+    _git(tmp_path, "add", "large.txt")
+    _git(tmp_path, "commit", "-qm", "add large file")
+    target.write_text("b" * 200_000 + "\n", encoding="utf-8")
+
+    scope = collect_review_scope(workspace, staged=False, base=None)
+
+    assert len(scope.encode("utf-8")) <= 128 * 1024
+    assert "omitted" in scope.lower()
+
+
 @pytest.mark.asyncio
 async def test_review_defense_in_depth_rejects_hallucinated_edit(tmp_path):
     workspace = _repository(tmp_path)
@@ -208,3 +300,47 @@ async def test_review_cli_assembles_read_only_agent(monkeypatch, tmp_path):
     assert "selected diff marker" in captured["prompt"]
     assert captured["model"] == "deepseek-flash"
     assert captured["max_steps"] == 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [["review", "--staged"], ["review", "--base", "main"]])
+async def test_scoped_review_does_not_expose_dirty_worktree_tools(
+    monkeypatch, tmp_path, arguments
+):
+    captured = {}
+
+    class FakeDeepSeekClient:
+        def __init__(self, api_key, model="deepseek-flash"):
+            pass
+
+    class FakeTools:
+        def __init__(self, workspace, policy, io, *, allow_edit=True, **_kwargs):
+            pass
+
+        async def execute(self, _call):
+            raise AssertionError("Scoped review must not execute worktree tools")
+
+    class FakeAgent:
+        def __init__(self, model, io, definitions, execute_tool, max_steps=30):
+            captured["definitions"] = definitions
+
+        async def run(
+            self, task, system_prompt, *, workspace_summary=None
+        ) -> AgentResult:
+            captured["prompt"] = system_prompt
+            return AgentResult("No findings.", "verified", (), None)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "secret-key")
+    monkeypatch.setattr(cli, "DeepSeekClient", FakeDeepSeekClient)
+    monkeypatch.setattr(cli, "LocalTools", FakeTools)
+    monkeypatch.setattr(cli, "CodingAgent", FakeAgent)
+    monkeypatch.setattr(
+        cli,
+        "collect_review_scope",
+        lambda workspace, *, staged, base: "authoritative selected diff",
+    )
+
+    assert await cli.async_main(arguments) == 0
+    assert captured["definitions"] == []
+    assert "workspace tools are disabled" in captured["prompt"].lower()

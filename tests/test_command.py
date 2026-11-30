@@ -90,6 +90,7 @@ async def test_command_runs_in_requested_workspace_cwd(tmp_path):
 
     assert not result.is_error
     assert result.verification_command == command
+    assert result.workspace_may_have_changed
     assert (folder / "marker.txt").read_text() == "from child"
     assert not (tmp_path / "marker.txt").exists()
 

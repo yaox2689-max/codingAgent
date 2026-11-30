@@ -9,6 +9,9 @@ _VERIFICATION_REMINDER = (
     "Run the most relevant tests, lint, build, or other check now. If no useful "
     "verification is possible, explain why in the final answer."
 )
+_UNVERIFIED_SUMMARY = (
+    "The latest workspace changes could not be verified after two reminders."
+)
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,7 @@ class ToolResult:
     is_error: bool = False
     changed_files: tuple[str, ...] = ()
     verification_command: str | None = None
+    workspace_may_have_changed: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,7 @@ class AgentState:
     last_call: tuple[str, str] | None = None
     consecutive_calls: int = 0
     verification_reminders: int = 0
+    workspace_dirty: bool = False
 
     def is_repeated_call(self, call: ToolCall) -> bool:
         call_key = (call.name, call.arguments_json)
@@ -110,28 +115,33 @@ class CodingAgent:
         )
         for _ in range(self.max_steps):
             streamed = False
+            buffered_text: list[str] = []
 
-            async def on_text(text: str) -> None:
+            async def on_text(
+                text: str, buffered_text: list[str] = buffered_text
+            ) -> None:
                 nonlocal streamed
                 streamed = True
-                await self.io.write_text(text)
+                if state.workspace_dirty and state.verification_command is None:
+                    buffered_text.append(text)
+                else:
+                    await self.io.write_text(text)
 
             turn = await self.model.complete(
                 state.messages, self.tool_definitions, on_text=on_text
             )
             state.messages.append(turn.message)
             if not turn.tool_calls:
-                if state.changed_files and state.verification_command is None:
+                if state.workspace_dirty and state.verification_command is None:
                     if state.verification_reminders < 2:
                         state.messages.append(
                             {"role": "user", "content": _VERIFICATION_REMINDER}
                         )
                         state.verification_reminders += 1
                         continue
-                    if turn.text and not streamed:
-                        await self.io.write_text(turn.text)
+                    await self.io.write_text(_UNVERIFIED_SUMMARY)
                     return AgentResult(
-                        text=turn.text,
+                        text=_UNVERIFIED_SUMMARY,
                         status="unverified",
                         changed_files=tuple(sorted(state.changed_files)),
                         verification_command=None,
@@ -147,6 +157,9 @@ class CodingAgent:
 
             if turn.text and not streamed:
                 await self.io.write_text(turn.text)
+            elif buffered_text:
+                for text in buffered_text:
+                    await self.io.write_text(text)
 
             for call in turn.tool_calls:
                 await self.io.show_tool_call(call)
@@ -167,10 +180,16 @@ class CodingAgent:
                 )
                 if result.changed_files:
                     state.changed_files.update(result.changed_files)
+                    state.workspace_dirty = True
+                    state.verification_command = None
+                    state.verification_reminders = 0
+                if result.workspace_may_have_changed:
+                    state.workspace_dirty = True
                     state.verification_command = None
                     state.verification_reminders = 0
                 if not result.is_error and result.verification_command is not None:
                     state.verification_command = result.verification_command
+                    state.workspace_dirty = False
                     state.verification_reminders = 0
                 await self.io.show_tool_result(result)
 

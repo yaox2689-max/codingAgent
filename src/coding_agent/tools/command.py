@@ -126,6 +126,7 @@ async def _execute(
         verification_command=input.command
         if success and input.purpose == "verify"
         else None,
+        workspace_may_have_changed=True,
     )
 
 

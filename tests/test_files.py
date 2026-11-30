@@ -344,3 +344,24 @@ async def test_edit_input_validation_is_visible_to_model(tmp_path, invalid, fiel
     assert message["tool_call_id"] == call.id
     assert "validation error" in message["content"].lower()
     assert field in message["content"]
+
+
+def test_edit_result_bounds_a_huge_single_line_diff(tmp_path):
+    original = "START" + "a" * 100_000 + "\n"
+    target = tmp_path / "large.txt"
+    target.write_text(original, encoding="utf-8", newline="")
+
+    result = files.edit_file(
+        Workspace(tmp_path),
+        EditFileInput(
+            path="large.txt",
+            old_text="START",
+            new_text="BEGIN",
+            expected_sha256=hashlib.sha256(original.encode()).hexdigest(),
+        ),
+    )
+
+    assert not result.is_error
+    assert len(result.content.encode("utf-8")) <= 64 * 1024
+    assert "SHA-256:" in result.content
+    assert "omitted" in result.content.lower()
