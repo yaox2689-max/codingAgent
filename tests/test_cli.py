@@ -64,9 +64,14 @@ def test_review_rejects_conflicting_diff_scopes():
 
 
 @pytest.mark.asyncio
-async def test_review_command_remains_unimplemented(capsys):
+async def test_review_without_api_key_fails_concisely(monkeypatch, capsys):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
     assert await async_main(["review"]) != 0
-    assert "review" in capsys.readouterr().err
+
+    error = capsys.readouterr().err
+    assert "DEEPSEEK_API_KEY" in error
+    assert "Traceback" not in error
 
 
 @dataclass
