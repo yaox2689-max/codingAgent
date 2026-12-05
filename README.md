@@ -16,21 +16,24 @@ Agent 框架。CLI 与 Agent 核心逻辑已分离，但不为尚未出现的扩
 
 ```powershell
 uv sync --all-groups
-$env:DEEPSEEK_API_KEY = "your-key"
-uv run coding-agent --help
+Copy-Item .env.example .env
+# 编辑 .env，只在本机填入当前有效的 DeepSeek API Key
+uv run --env-file .env coding-agent --help
 ```
 
-API Key 只从环境变量读取。错误消息不会输出 Provider 原始诊断，以避免意外暴露
-凭据。
+`.env` 已被 Git 忽略，`.env.example` 只保留空占位符。API Key 仍然只从环境变量
+读取，uv 负责在启动命令时加载 `.env`，项目不增加 dotenv 运行时依赖。若旧 Key 曾被
+粘贴到聊天、日志或其他位置，请先在 DeepSeek 控制台轮换它，再把新值写入本机
+`.env`。错误消息不会输出 Provider 原始诊断，以避免意外暴露凭据。
 
 ## 开发模式
 
-在要处理的项目目录中运行：
+在本仓库根目录中体验：
 
 ```powershell
-uv run coding-agent run "创建一个带 pytest 的 Python 计算器"
-uv run coding-agent run
-uv run coding-agent run "修复失败测试" --model deepseek-flash --max-steps 30
+uv run --env-file .env coding-agent run "创建一个带 pytest 的 Python 计算器"
+uv run --env-file .env coding-agent run
+uv run --env-file .env coding-agent run "修复失败测试" --model deepseek-flash --max-steps 30
 ```
 
 不传任务文本时，CLI 只读取一次任务输入；它不是持续聊天 REPL。
@@ -38,23 +41,29 @@ uv run coding-agent run "修复失败测试" --model deepseek-flash --max-steps 
 `--auto` 会自动批准模型请求的文件编辑和 shell 命令：
 
 ```powershell
-uv run coding-agent run "实现需求并运行测试" --auto
+uv run --env-file .env coding-agent run "实现需求并运行测试" --auto
 ```
 
 警告：本项目不是沙箱。命令以当前 Windows 用户权限运行，`--auto` 只应在你信任的
 工作区中使用。
 
+要让 Agent 处理另一个项目，先进入目标目录，再显式指定 Agent 项目和本地 env 文件：
+
+```powershell
+uv run --project D:\Pycharm\CodingAgent --env-file D:\Pycharm\CodingAgent\.env coding-agent run
+```
+
 ## 代码审查模式
 
 ```powershell
 # HEAD 相对的 staged + unstaged 跟踪文件，并包含未忽略的 untracked 文本文件
-uv run coding-agent review
+uv run --env-file .env coding-agent review
 
 # 只审查 index 相对 HEAD 的变化
-uv run coding-agent review --staged
+uv run --env-file .env coding-agent review --staged
 
 # 只审查 merge-base(REF, HEAD)..HEAD 的已提交变化
-uv run coding-agent review --base main
+uv run --env-file .env coding-agent review --base main
 ```
 
 Review 复用同一个 Agent Loop，但不会向模型暴露 `edit_file`，执行器也会拒绝模型
@@ -106,9 +115,8 @@ uv run ty check
 真实 API 冒烟测试是显式 opt-in，会产生 API 费用：
 
 ```powershell
-$env:DEEPSEEK_API_KEY = "your-key"
 $env:RUN_LIVE_DEEPSEEK = "1"
-uv run pytest -m live tests/test_e2e.py -q
+uv run --env-file .env pytest -m live tests/test_e2e.py -q
 ```
 
 测试覆盖 Agent Loop、流式文本与工具参数聚合、路径边界、精确编辑、权限审批、命令
@@ -122,3 +130,7 @@ uv run pytest -m live tests/test_e2e.py -q
 - 没有真正的 OS 沙箱；命令批准是信任边界。
 - 上下文依赖按需读取、工具输出上限和步骤上限，不做向量索引或自动压缩。
 - 不自动提交、回滚或修改 Git metadata。
+
+## 许可证
+
+本项目以 [Apache-2.0](LICENSE) 许可证发布，版权归 Coding Agent contributors。

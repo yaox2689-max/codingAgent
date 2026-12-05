@@ -10,3 +10,9 @@ build/
 dist/
 *.egg-info/
 .superpowers/
+
+# Local environment files
+.env
+.env.*
+.envrc
+!.env.example

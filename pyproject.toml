@@ -3,6 +3,7 @@ name = "coding-agent"
 version = "0.1.0"
 description = "A Windows-first CLI coding agent for DeepSeek"
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "openai>=3.60.0",
