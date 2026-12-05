@@ -44,6 +44,7 @@ def test_private_env_variants_are_ignored_but_example_is_trackable(tmp_path: Pat
     assert _is_ignored(tmp_path, ".env")
     assert _is_ignored(tmp_path, ".env.local")
     assert _is_ignored(tmp_path, ".envrc")
+    assert _is_ignored(tmp_path, ".idea/workspace.xml")
     assert not _is_ignored(tmp_path, ".env.example")
 
 
