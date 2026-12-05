@@ -123,6 +123,12 @@ uv run --env-file .env pytest -m live tests/test_e2e.py -q
 取消、三种 review diff 范围，以及“空目录建项目 / 失败后修复 / 只读审查”三条端到端
 路径。
 
+## 参与和安全
+
+提交改动前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，其中列出了本地环境、质量检查
+和凭据处理规则。安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告，不要在公开 Issue
+中披露漏洞或密钥。
+
 ## 当前限制
 
 - 仅保证 Windows 11。
