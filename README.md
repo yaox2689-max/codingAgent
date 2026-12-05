@@ -16,7 +16,7 @@ Agent 框架。CLI 与 Agent 核心逻辑已分离，但不为尚未出现的扩
 
 ```powershell
 uv sync --all-groups
-Copy-Item .env.example .env
+if (!(Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 # 编辑 .env，只在本机填入当前有效的 DeepSeek API Key
 uv run --env-file .env coding-agent --help
 ```
