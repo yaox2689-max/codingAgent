@@ -46,6 +46,12 @@ def test_apache_license_is_consistent():
     assert "Apache-2.0" in readme
 
 
+def test_readme_does_not_embed_the_maintainers_workspace_path():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert str(ROOT) not in readme
+
+
 def test_public_repository_files_exist_and_are_linked():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 

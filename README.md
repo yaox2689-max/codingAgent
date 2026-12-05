@@ -50,7 +50,8 @@ uv run --env-file .env coding-agent run "实现需求并运行测试" --auto
 要让 Agent 处理另一个项目，先进入目标目录，再显式指定 Agent 项目和本地 env 文件：
 
 ```powershell
-uv run --project D:\Pycharm\CodingAgent --env-file D:\Pycharm\CodingAgent\.env coding-agent run
+$agentRoot = "C:\path\to\CodingAgent"
+uv run --project $agentRoot --env-file "$agentRoot\.env" coding-agent run
 ```
 
 ## 代码审查模式
