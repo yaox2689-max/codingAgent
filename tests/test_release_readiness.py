@@ -6,20 +6,26 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _is_ignored(path: str) -> bool:
+def _is_ignored(repository: Path, path: str) -> bool:
     result = subprocess.run(
         ["git", "check-ignore", "--quiet", "--", path],
-        cwd=ROOT,
+        cwd=repository,
         check=False,
     )
     return result.returncode == 0
 
 
-def test_private_env_variants_are_ignored_but_example_is_trackable():
-    assert _is_ignored(".env")
-    assert _is_ignored(".env.local")
-    assert _is_ignored(".envrc")
-    assert not _is_ignored(".env.example")
+def test_private_env_variants_are_ignored_but_example_is_trackable(tmp_path: Path):
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text(
+        (ROOT / ".gitignore").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    assert _is_ignored(tmp_path, ".env")
+    assert _is_ignored(tmp_path, ".env.local")
+    assert _is_ignored(tmp_path, ".envrc")
+    assert not _is_ignored(tmp_path, ".env.example")
 
 
 def test_env_example_contains_only_empty_assignments():
