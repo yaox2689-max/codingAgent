@@ -1,7 +1,7 @@
 # Coding Agent
 
-一个面向学习与实习实践的、Windows-first 的 Python CLI Coding Agent。它使用
-DeepSeek 完成单任务 Agent Loop，能够在空目录创建项目、理解和修改已有代码、
+一个面向学习与实习实践的、Windows-first 的 Python CLI Coding Agent。它默认使用
+DeepSeek，也支持其他兼容模型，能够在空目录创建项目、理解和修改已有代码、
 运行命令与测试，并提供只读代码审查。
 
 当前版本刻意保持最小：没有 Desktop、MCP、ACP、多 Agent、插件、长期记忆或
@@ -12,7 +12,7 @@ Agent 框架。CLI 与 Agent 核心逻辑已分离，但不为尚未出现的扩
 - Windows 11
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
-- 可用的 DeepSeek API Key
+- 默认接入需要 DeepSeek API Key，其他模型的配置见下文
 
 ```powershell
 uv sync --all-groups
@@ -25,6 +25,40 @@ uv run --env-file .env coding-agent --help
 读取，uv 负责在启动命令时加载 `.env`，项目不增加 dotenv 运行时依赖。若旧 Key 曾被
 粘贴到聊天、日志或其他位置，请先在 DeepSeek 控制台轮换它，再把新值写入本机
 `.env`。错误消息不会输出 Provider 原始诊断，以避免意外暴露凭据。
+
+## 选择模型
+
+`run` 和 `review` 都支持 `--provider`、`--model` 和 `--base-url`。可在 `.env` 中设置
+`CODING_AGENT_PROVIDER`、`CODING_AGENT_MODEL` 和 `CODING_AGENT_BASE_URL` 作为默认值，
+命令行参数优先。默认提供商为 `deepseek`，默认模型为 `deepseek-flash`。选用其他
+提供商时，请用 `--model` 或 `CODING_AGENT_MODEL` 显式指定对应服务的模型 ID。
+
+| `--provider` | API Key 环境变量 | 接入方式 |
+| --- | --- | --- |
+| `deepseek` | `DEEPSEEK_API_KEY` | DeepSeek 官方接口 |
+| `openai` | `OPENAI_API_KEY` | OpenAI 官方接口 |
+| `anthropic` | `ANTHROPIC_API_KEY` | Anthropic 官方兼容接口，适合评估 |
+| `gemini` | `GEMINI_API_KEY` | Google Gemini 官方兼容接口 |
+| `openrouter` | `OPENROUTER_API_KEY` | OpenRouter 官方接口 |
+| `ollama` | `OLLAMA_API_KEY`（可选） | 默认连接 `http://localhost:11434/v1` |
+| `openai-compatible` | `CODING_AGENT_API_KEY`（可选） | 自定义兼容接口，须设置基础 URL |
+
+只有 `ollama` 和 `openai-compatible` 接受 `--base-url` 或 `CODING_AGENT_BASE_URL`，
+其余预设使用固定地址。填写服务的基础 URL，例如 `http://localhost:11434/v1`，客户端会
+添加 `/chat/completions`。通过 `openai-compatible` 可接入 LiteLLM、vLLM 或其他云端
+网关。使用 Anthropic 的生产环境可优先选用兼容网关。[LiteLLM 网关文档](https://docs.litellm.ai/docs/simple_proxy) ·
+[Anthropic 兼容接口文档](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk)
+
+模型和服务需要同时支持 Chat Completions 流式响应与函数调用，才能使用完整的 Agent
+工具。使用其他协议的模型可通过兼容网关接入。客户端复用已有依赖。
+
+```powershell
+# 使用 Ollama 上已安装的模型
+uv run --env-file .env coding-agent run "说明项目结构" --provider ollama --model qwen3:8b
+
+# 将 my-tool-model 换成 LiteLLM 网关配置的模型名
+uv run --env-file .env coding-agent review --provider openai-compatible --model my-tool-model --base-url http://localhost:4000
+```
 
 ## 开发模式
 
@@ -95,7 +129,7 @@ Review 复用同一个 Agent Loop，但不会向模型暴露 `edit_file`，执�
 核心循环只有一条：
 
 ```text
-用户任务 → DeepSeek → 工具调用 → 本地结果 → DeepSeek → 最终回答
+用户任务 → 模型 → 工具调用 → 本地结果 → 模型 → 最终回答
 ```
 
 文件发生变化后，Agent 会要求运行相关测试、lint 或 build。只有最新编辑之后的验证
@@ -133,7 +167,6 @@ uv run --env-file .env pytest -m live tests/test_e2e.py -q
 ## 当前限制
 
 - 仅保证 Windows 11。
-- 仅支持 DeepSeek，不提供 Provider 注册中心。
 - 没有真正的 OS 沙箱；命令批准是信任边界。
 - 上下文依赖按需读取、工具输出上限和步骤上限，不做向量索引或自动压缩。
 - 不自动提交、回滚或修改 Git metadata。
