@@ -1,6 +1,5 @@
 import argparse
 import asyncio
-import os
 import subprocess
 import sys
 import tempfile
@@ -10,15 +9,22 @@ from typing import NoReturn, TextIO
 
 from rich.console import Console
 
-from coding_agent.agent import AgentResult, CodingAgent, ToolCall, ToolResult
+from coding_agent.agent import AgentResult, ChatModel, CodingAgent, ToolCall, ToolResult
 from coding_agent.context import truncate_utf8_for_model
-from coding_agent.deepseek import DeepSeekClient, DeepSeekError
+from coding_agent.deepseek import DeepSeekClient
+from coding_agent.openai_compatible import ModelProviderError, OpenAICompatibleClient
 from coding_agent.permissions import (
     ApprovalRequest,
     PermissionPolicy,
     is_sensitive_path,
 )
 from coding_agent.prompts import development_prompt, review_prompt
+from coding_agent.providers import (
+    PROVIDER_NAMES,
+    ModelConfig,
+    ModelConfigError,
+    resolve_model_config,
+)
 from coding_agent.tools import LocalTools, tool_definitions
 from coding_agent.workspace import Workspace
 
@@ -79,9 +85,6 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("prompt", nargs="?", help="Coding task to run")
     run.add_argument("--auto", action="store_true", help="Enable automatic approvals")
     run.add_argument(
-        "--model", default="deepseek-flash", help="DeepSeek model to use"
-    )
-    run.add_argument(
         "--max-steps", type=int, default=30, help="Maximum number of model steps"
     )
 
@@ -92,14 +95,38 @@ def build_parser() -> argparse.ArgumentParser:
         "--base", metavar="REF", help="Review commits from the merge base"
     )
 
+    for command in (run, review):
+        command.add_argument(
+            "--provider",
+            choices=PROVIDER_NAMES,
+            help="Model provider (default: deepseek)",
+        )
+        command.add_argument("--model", help="Model ID accepted by the provider")
+        command.add_argument(
+            "--base-url", help="API base URL for openai-compatible or ollama"
+        )
     return parser
 
 
 async def async_main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        config = resolve_model_config(args.provider, args.model, args.base_url)
+    except ModelConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
     if args.command == "review":
-        return await _review_command(args)
-    return await _run_command(args)
+        return await _review_command(args, config)
+    return await _run_command(args, config)
+
+
+def _model_client(config: ModelConfig) -> ChatModel:
+    if config.provider == "deepseek":
+        return DeepSeekClient(api_key=config.api_key, model=config.model)
+    return OpenAICompatibleClient(
+        api_key=config.api_key, model=config.model, base_url=config.base_url
+    )
 
 
 def collect_review_scope(
@@ -345,12 +372,7 @@ def _new_file_patch(relative: str, text: str) -> str:
     return patch
 
 
-async def _run_command(args: argparse.Namespace) -> int:
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
-        print("DEEPSEEK_API_KEY is required.", file=sys.stderr)
-        return 2
-
+async def _run_command(args: argparse.Namespace, config: ModelConfig) -> int:
     task = args.prompt
     if task is None:
         try:
@@ -371,7 +393,7 @@ async def _run_command(args: argparse.Namespace) -> int:
             style="bold yellow",
             markup=False,
         )
-    model = DeepSeekClient(api_key=api_key, model=args.model)
+    model = _model_client(config)
     local_tools = LocalTools(workspace, policy, io, allow_edit=True)
     agent = CodingAgent(
         model,
@@ -386,7 +408,7 @@ async def _run_command(args: argparse.Namespace) -> int:
             development_prompt(),
             workspace_summary=workspace.summary(),
         )
-    except DeepSeekError as exc:
+    except ModelProviderError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except asyncio.CancelledError:
@@ -397,12 +419,7 @@ async def _run_command(args: argparse.Namespace) -> int:
     return _exit_code(result, sys.stderr)
 
 
-async def _review_command(args: argparse.Namespace) -> int:
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
-        print("DEEPSEEK_API_KEY is required.", file=sys.stderr)
-        return 2
-
+async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
     workspace = Workspace(Path.cwd())
     try:
         diff_scope = await asyncio.to_thread(
@@ -417,7 +434,7 @@ async def _review_command(args: argparse.Namespace) -> int:
 
     policy = PermissionPolicy()
     io = TerminalIO(policy)
-    model = DeepSeekClient(api_key=api_key, model="deepseek-flash")
+    model = _model_client(config)
     local_tools = LocalTools(workspace, policy, io, allow_edit=False)
     scoped = args.staged or args.base is not None
 
@@ -452,7 +469,7 @@ async def _review_command(args: argparse.Namespace) -> int:
                 else workspace.summary()
             ),
         )
-    except DeepSeekError as exc:
+    except ModelProviderError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except asyncio.CancelledError:

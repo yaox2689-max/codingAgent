@@ -271,3 +271,99 @@ def test_installed_console_script_displays_help():
 
     assert result.returncode == 0
     assert "{run,review}" in result.stdout
+
+
+@pytest.mark.parametrize("command", ["run", "review"])
+def test_commands_accept_provider_model_and_base_url(command):
+    args = build_parser().parse_args(
+        [
+            command,
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "team/code-model",
+            "--base-url",
+            "http://localhost:8000/v1",
+        ]
+    )
+
+    assert args.provider == "openai-compatible"
+    assert args.model == "team/code-model"
+    assert args.base_url == "http://localhost:8000/v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["run", "review"])
+async def test_commands_use_the_selected_provider(monkeypatch, tmp_path, command):
+    from coding_agent.agent import AssistantTurn
+
+    received = []
+
+    class CustomEndpoint:
+        def __init__(self, api_key, model, base_url):
+            received.append((api_key, model, base_url))
+
+        async def complete(self, messages, tools, on_text=None):
+            return AssistantTurn({"role": "assistant", "content": "Done"}, "Done", ())
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", CustomEndpoint)
+    monkeypatch.setenv("CODING_AGENT_PROVIDER", "openai")
+    monkeypatch.setenv("CODING_AGENT_MODEL", "different-model")
+    monkeypatch.setenv("CODING_AGENT_BASE_URL", "https://unused.invalid/v1")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "unrelated-key")
+    monkeypatch.setenv("CODING_AGENT_API_KEY", "custom-endpoint-key")
+
+    args = [command, "Check this project"] if command == "run" else [command]
+    args += [
+        "--provider",
+        "openai-compatible",
+        "--model",
+        "team/code-model",
+        "--base-url",
+        "http://localhost:8000/v1",
+    ]
+
+    assert await async_main(args) == 0
+    assert received == [
+        ("custom-endpoint-key", "team/code-model", "http://localhost:8000/v1")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_missing_credentials_names_the_selected_provider_key(monkeypatch, capsys):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "never-share-this-key")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    assert (
+        await async_main(["run", "hello", "--provider", "openai", "--model", "any"])
+        == 2
+    )
+
+    error = capsys.readouterr().err
+    assert "OPENAI_API_KEY" in error
+    assert "never-share-this-key" not in error
+
+
+@pytest.mark.asyncio
+async def test_builtin_cloud_provider_rejects_base_url_override(monkeypatch, capsys):
+    monkeypatch.setenv("OPENAI_API_KEY", "never-share-this-key")
+
+    assert (
+        await async_main(
+            [
+                "review",
+                "--provider",
+                "openai",
+                "--model",
+                "any",
+                "--base-url",
+                "https://unknown.invalid/v1",
+            ]
+        )
+        == 2
+    )
+
+    error = capsys.readouterr().err
+    assert "openai-compatible" in error
+    assert "never-share-this-key" not in error
