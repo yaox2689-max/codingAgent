@@ -1,7 +1,7 @@
 # Coding Agent
 
-一个面向学习与实习实践的、Windows-first 的 Python CLI Coding Agent。它使用
-DeepSeek 创建项目、理解和修改已有代码、运行命令与测试，并提供多轮交互、
+一个面向学习与实习实践的、Windows-first 的 Python CLI Coding Agent。它默认使用
+DeepSeek，也支持其他兼容模型，可以创建项目、理解和修改已有代码、运行命令与测试，并提供多轮交互、
 单次开发任务和只读代码审查。支持本地会话恢复、上下文压缩、项目指令、权限规则、
 编辑检查点、Skills、Hooks、MCP stdio 工具和只读子代理。
 
@@ -10,7 +10,7 @@ DeepSeek 创建项目、理解和修改已有代码、运行命令与测试，�
 - Windows 11
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
-- 可用的 DeepSeek API Key
+- 所选模型提供方的 API Key，本地兼容服务也可使用免密接口
 
 ```powershell
 uv sync --all-groups
@@ -24,9 +24,43 @@ uv run --env-file .env coding-agent --help
 粘贴到聊天、日志或其他位置，请先在 DeepSeek 控制台轮换它，再把新值写入本机
 `.env`。错误消息不会输出 Provider 原始诊断，以避免意外暴露凭据。
 
+## 选择模型
+
+`run`、`chat` 和 `review` 都支持 `--provider`、`--model` 和 `--base-url`。可在 `.env` 中设置
+`CODING_AGENT_PROVIDER`、`CODING_AGENT_MODEL` 和 `CODING_AGENT_BASE_URL` 作为默认值，
+命令行参数优先。默认提供商为 `deepseek`，默认模型为 `deepseek-flash`。选用其他
+提供商时，请用 `--model` 或 `CODING_AGENT_MODEL` 显式指定对应服务的模型 ID。
+
+| `--provider` | API Key 环境变量 | 接入方式 |
+| --- | --- | --- |
+| `deepseek` | `DEEPSEEK_API_KEY` | DeepSeek 官方接口 |
+| `openai` | `OPENAI_API_KEY` | OpenAI 官方接口 |
+| `anthropic` | `ANTHROPIC_API_KEY` | Anthropic 官方兼容接口，适合评估 |
+| `gemini` | `GEMINI_API_KEY` | Google Gemini 官方兼容接口 |
+| `openrouter` | `OPENROUTER_API_KEY` | OpenRouter 官方接口 |
+| `ollama` | `OLLAMA_API_KEY`（可选） | 默认连接 `http://localhost:11434/v1` |
+| `openai-compatible` | `CODING_AGENT_API_KEY`（可选） | 自定义兼容接口，须设置基础 URL |
+
+只有 `ollama` 和 `openai-compatible` 接受 `--base-url` 或 `CODING_AGENT_BASE_URL`，
+其余预设使用固定地址。填写服务的基础 URL，例如 `http://localhost:11434/v1`，客户端会
+添加 `/chat/completions`。通过 `openai-compatible` 可接入 LiteLLM、vLLM 或其他云端
+网关。使用 Anthropic 的生产环境可优先选用兼容网关。[LiteLLM 网关文档](https://docs.litellm.ai/docs/simple_proxy) ·
+[Anthropic 兼容接口文档](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk)
+
+模型和服务需要同时支持 Chat Completions 流式响应与函数调用，才能使用完整的 Agent
+工具。使用其他协议的模型可通过兼容网关接入。客户端复用已有依赖。
+
+```powershell
+# 使用 Ollama 上已安装的模型
+uv run --env-file .env coding-agent run "说明项目结构" --provider ollama --model qwen3:8b
+
+# 将 my-tool-model 换成 LiteLLM 网关配置的模型名
+uv run --env-file .env coding-agent review --provider openai-compatible --model my-tool-model --base-url http://localhost:4000
+```
+
 ## 多轮交互
 
-在同一终端会话中连续提问、补充要求或继续修改。每轮会把此前的消息和工具结果作为上下文发给 DeepSeek。
+在同一终端会话中连续提问、补充要求或继续修改。每轮会把此前的消息和工具结果作为上下文发给所选模型。
 
 ```powershell
 uv run --env-file .env coding-agent chat
@@ -36,7 +70,7 @@ uv run --env-file .env coding-agent chat "继续修复" --resume SESSION_ID
 uv run coding-agent sessions
 ```
 
-`chat` 可选传入第一条消息，支持 `--model`、`--max-steps` 和 `--auto`。
+`chat` 可选传入第一条消息，支持模型选择参数、`--max-steps` 和 `--auto`。
 `--max-steps` 限制每轮的模型步骤数。
 
 - `/help` 显示可用命令。
@@ -48,8 +82,10 @@ uv run coding-agent sessions
 
 退出时若仍有 Agent 的修改待验证，CLI 会报告状态并返回退出码 `1`。
 `run` 和 `chat` 会显示会话 ID，并在每个工具结果和任务结束时原子保存消息及验证状态。
-`--resume` 默认选择当前工作区最近的会话，也可指定 ID。恢复默认沿用已保存的模型，
-`--model` 可以覆盖它。同一个会话只能被一个进程打开。恢复涉及编辑的会话后会要求重新验证。
+`--resume` 默认选择当前工作区最近的会话，也可指定 ID。恢复沿用保存的提供方、模型及自定义接口地址，
+CLI 参数可以覆盖它们。切换提供方时，使用该提供方的 `--model` 或环境变量配置。凭据始终从当前环境读取。
+旧版会话默认按 DeepSeek 恢复。同一个会话只能被一个进程打开，涉及编辑的会话恢复后会要求重新验证。
+切换提供方、模型或接口地址时，会保留对话及工具结果，清理原服务的专用推理元数据和工具签名。
 
 会话和检查点以明文存放在目标工作区的 `.coding-agent/state/`，目录自带 Git 忽略规则。
 经批准读取的文件内容也可能进入会话记录。模型文件工具无法读取或修改该目录。
@@ -132,7 +168,7 @@ Review 复用同一个 Agent Loop，但不会向模型暴露 `edit_file`，执�
 核心循环只有一条：
 
 ```text
-用户任务 → DeepSeek → 工具调用 → 本地结果 → DeepSeek → 最终回答
+用户任务 → 所选模型 → 工具调用 → 本地结果 → 所选模型 → 最终回答
 ```
 
 文件发生变化后，Agent 会要求运行相关测试、lint 或 build。只有最新编辑之后的验证
@@ -253,7 +289,7 @@ uv run --env-file .env pytest -m live tests/test_e2e.py -q
 ## 当前限制
 
 - 仅保证 Windows 11。
-- 仅支持 DeepSeek，不提供 Provider 注册中心。
+- 模型接口需要支持 Chat Completions 流式响应和函数调用。
 - 没有真正的 OS 沙箱；命令批准是信任边界。
 - 上下文依赖按需读取、工具输出上限和步骤上限。
 - Git 提交与 Git metadata 由用户管理，文件回滚通过检查点完成。

@@ -178,6 +178,15 @@ class SessionStore:
                 or row["updated"] < 0
             ):
                 raise SessionError(f"Invalid metadata for session {key}.")
+            if suffix == ".json" and (
+                not isinstance(row.get("provider", "deepseek"), str)
+                or not row.get("provider", "deepseek")
+                or (
+                    row.get("base_url") is not None
+                    and not isinstance(row["base_url"], str)
+                )
+            ):
+                raise SessionError(f"Invalid model configuration for session {key}.")
             return row
         except (
             OSError,
@@ -199,19 +208,33 @@ class SessionStore:
         except OSError as exc:
             raise SessionError(str(exc)) from exc
 
-    def create(self, model):
+    def create(self, model, *, provider="deepseek", base_url=None):
         key = uuid.uuid4().hex
-        self.save(key, AgentState([]), model)
+        self.save(key, AgentState([]), model, provider=provider, base_url=base_url)
         return key
 
-    def save(self, session_id, state, model):
+    def save(self, session_id, state, model, *, provider="deepseek", base_url=None):
         payload = asdict(state)
         payload["changed_files"] = sorted(state.changed_files)
         self.write_record(
             session_id,
             ".json",
-            {"state": payload, "model": model, "updated": time.time()},
+            {
+                "state": payload,
+                "model": model,
+                "provider": provider,
+                "base_url": base_url,
+                "updated": time.time(),
+            },
         )
+
+    def model_config(self, session_id):
+        row = self.read_record(session_id, ".json")
+        return {
+            "provider": row.get("provider", "deepseek"),
+            "model": row["model"],
+            "base_url": row.get("base_url"),
+        }
 
     def load(self, session_id):
         row = self.read_record(session_id, ".json")

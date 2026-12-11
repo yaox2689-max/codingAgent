@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -16,6 +15,7 @@ from rich.console import Console
 from coding_agent.agent import (
     AgentResult,
     AgentState,
+    ChatModel,
     CodingAgent,
     ToolCall,
     ToolResult,
@@ -28,14 +28,21 @@ from coding_agent.compaction import (
 )
 from coding_agent.configuration import ProjectContext, Settings, load_settings
 from coding_agent.context import initial_messages, truncate_utf8_for_model
-from coding_agent.deepseek import DeepSeekClient, DeepSeekError
+from coding_agent.deepseek import DeepSeekClient
 from coding_agent.extensions import ExtensionTools
+from coding_agent.openai_compatible import ModelProviderError, OpenAICompatibleClient
 from coding_agent.permissions import (
     ApprovalRequest,
     PermissionPolicy,
     is_sensitive_path,
 )
 from coding_agent.prompts import development_prompt, review_prompt
+from coding_agent.providers import (
+    PROVIDER_NAMES,
+    ModelConfig,
+    ModelConfigError,
+    resolve_model_config,
+)
 from coding_agent.sessions import SessionError, SessionStore
 from coding_agent.tools import LocalTools, ReadFileInput, tool_definitions
 from coding_agent.workspace import Workspace
@@ -102,10 +109,6 @@ def build_parser() -> argparse.ArgumentParser:
             "--auto", action="store_true", help="Enable automatic approvals"
         )
         command.add_argument(
-            "--model",
-            help="DeepSeek model (default deepseek-flash, or the resumed model)",
-        )
-        command.add_argument(
             "--max-steps", type=int, default=30, help="Maximum model steps per task"
         )
         command.add_argument(
@@ -129,6 +132,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--base", metavar="REF", help="Review commits from the merge base"
     )
 
+    for command in (run, chat, review):
+        command.add_argument(
+            "--provider",
+            choices=PROVIDER_NAMES,
+            help="Model provider (default deepseek, or the resumed provider)",
+        )
+        command.add_argument("--model", help="Model ID accepted by the provider")
+        command.add_argument(
+            "--base-url", help="API base URL for openai-compatible or ollama"
+        )
+
     return parser
 
 
@@ -143,8 +157,16 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError, OverflowError, SessionError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
+    config = None
+    if not getattr(args, "resume", None):
+        try:
+            config = resolve_model_config(args.provider, args.model, args.base_url)
+        except ModelConfigError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     if args.command == "review":
-        return await _review_command(args)
+        assert config is not None
+        return await _review_command(args, config)
     if args.max_steps < 1 or (
         args.context_budget_chars is not None and args.context_budget_chars < 8000
     ):
@@ -153,7 +175,52 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    return await _run_command(args)
+    return await _run_command(args, config)
+
+
+def _model_client(config: ModelConfig) -> ChatModel:
+    if config.provider == "deepseek":
+        return DeepSeekClient(api_key=config.api_key, model=config.model)
+    return OpenAICompatibleClient(
+        api_key=config.api_key, model=config.model, base_url=config.base_url
+    )
+
+
+def _resumed_model_config(args: argparse.Namespace, saved: dict) -> ModelConfig:
+    provider = args.provider or saved["provider"]
+    if provider != saved["provider"]:
+        return resolve_model_config(provider, args.model, args.base_url)
+    model = args.model if args.model is not None else saved["model"]
+    base_url = args.base_url
+    if base_url is None and provider in {"openai-compatible", "ollama"}:
+        base_url = saved["base_url"]
+    return resolve_model_config(provider, model, base_url)
+
+
+def _normalize_provider_history(state: AgentState) -> None:
+    fields = {
+        "audio",
+        "content",
+        "function_call",
+        "name",
+        "refusal",
+        "role",
+        "tool_calls",
+    }
+    for index, message in enumerate(state.messages):
+        if message["role"] != "assistant":
+            continue
+        portable = {key: value for key, value in message.items() if key in fields}
+        if "tool_calls" in portable:
+            portable["tool_calls"] = [
+                {
+                    key: value
+                    for key, value in call.items()
+                    if key in {"function", "id", "type"}
+                }
+                for call in portable["tool_calls"]
+            ]
+        state.messages[index] = portable
 
 
 def collect_review_scope(
@@ -423,12 +490,7 @@ def _new_file_patch(relative: str, text: str) -> str:
     return patch
 
 
-async def _run_command(args: argparse.Namespace) -> int:
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
-        print("DEEPSEEK_API_KEY is required.", file=sys.stderr)
-        return 2
-
+async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> int:
     task = args.prompt
     if args.command == "run":
         if task is None:
@@ -456,11 +518,29 @@ async def _run_command(args: argparse.Namespace) -> int:
         store = SessionStore(workspace)
         resume = getattr(args, "resume", None)
         identifier = store.latest() if resume == "latest" else resume
-        identifier = identifier or store.create(args.model or "deepseek-flash")
+        if identifier is None:
+            assert config is not None
+            identifier = store.create(
+                config.model, provider=config.provider, base_url=config.base_url
+            )
         with ExitStack() as stack:
             stack.enter_context(store.lock(identifier))
-            state, saved_model = store.load(identifier)
-            model_name = args.model or saved_model
+            state, _ = store.load(identifier)
+            if resume:
+                saved = store.model_config(identifier)
+                config = _resumed_model_config(args, saved)
+                connection_changed = (
+                    config.provider != saved["provider"]
+                    or config.model != saved["model"]
+                    or (
+                        saved["base_url"] is not None
+                        and config.base_url.rstrip("/") != saved["base_url"].rstrip("/")
+                    )
+                )
+                if connection_changed:
+                    # Opaque reasoning and tool signatures belong to the previous connection.
+                    _normalize_provider_history(state)
+            assert config is not None
             system_prompt = _project_prompt(context)
             if resume:
                 repair_interrupted_tools(state)
@@ -494,7 +574,7 @@ async def _run_command(args: argparse.Namespace) -> int:
                     style="bold yellow",
                     markup=False,
                 )
-            model = DeepSeekClient(api_key=api_key, model=model_name)
+            model = _model_client(config)
             checkpoints = CheckpointManager(store, identifier, workspace)
             recovered = checkpoints.recover()
             if recovered:
@@ -518,7 +598,13 @@ async def _run_command(args: argparse.Namespace) -> int:
             extensions = ExtensionTools(local_tools, settings, context, model)
 
             def save(current: AgentState) -> None:
-                store.save(identifier, current, model_name)
+                store.save(
+                    identifier,
+                    current,
+                    config.model,
+                    provider=config.provider,
+                    base_url=config.base_url,
+                )
 
             def starting_server() -> None:
                 state.workspace_dirty = True
@@ -555,8 +641,11 @@ async def _run_command(args: argparse.Namespace) -> int:
                 return _exit_code(result, sys.stderr)
             finally:
                 await extensions.close()
+    except ModelConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except (
-        DeepSeekError,
+        ModelProviderError,
         SessionError,
         CheckpointError,
         ContextLimitError,
@@ -642,7 +731,7 @@ async def _chat(
                     )
                     save(state)
                     io.console.print("Earlier context summarized.", markup=False)
-                except (DeepSeekError, ContextLimitError) as exc:
+                except (ModelProviderError, ContextLimitError) as exc:
                     print(str(exc), file=sys.stderr)
             case "/skills":
                 io.console.print(
@@ -736,7 +825,7 @@ async def _chat(
                         continue
                     checkpoints.begin_turn(prompt)
                     result = await agent.run_turn(prompt, state)
-                except (DeepSeekError, ContextLimitError, ValueError) as exc:
+                except (ModelProviderError, ContextLimitError, ValueError) as exc:
                     io.finish_output()
                     print(str(exc), file=sys.stderr)
                 else:
@@ -755,12 +844,7 @@ async def _chat(
     return 0
 
 
-async def _review_command(args: argparse.Namespace) -> int:
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
-        print("DEEPSEEK_API_KEY is required.", file=sys.stderr)
-        return 2
-
+async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
     workspace = Workspace(Path.cwd())
     try:
         settings = load_settings(workspace)
@@ -776,7 +860,7 @@ async def _review_command(args: argparse.Namespace) -> int:
 
     policy = PermissionPolicy(rules=settings.permissions)
     io = TerminalIO(policy)
-    model = DeepSeekClient(api_key=api_key, model="deepseek-flash")
+    model = _model_client(config)
     context = ProjectContext(workspace, policy)
     local_tools = LocalTools(
         workspace, policy, io, allow_edit=False, project_context=context
@@ -818,7 +902,7 @@ async def _review_command(args: argparse.Namespace) -> int:
                 else workspace.summary()
             ),
         )
-    except (DeepSeekError, ContextLimitError, ValueError) as exc:
+    except (ModelProviderError, ContextLimitError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except asyncio.CancelledError:
