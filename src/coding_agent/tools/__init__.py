@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -9,6 +10,8 @@ from coding_agent.agent import AgentIO, ToolCall, ToolResult
 from coding_agent.workspace import Workspace
 
 if TYPE_CHECKING:
+    from coding_agent.checkpoints import CheckpointManager
+    from coding_agent.configuration import ProjectContext
     from coding_agent.permissions import PermissionPolicy
 
 
@@ -101,12 +104,17 @@ class LocalTools:
         *,
         allow_edit: bool = True,
         cancel_event: asyncio.Event | None = None,
+        project_context: ProjectContext | None = None,
+        checkpoints: CheckpointManager | None = None,
     ) -> None:
         self.workspace = workspace
         self.policy = policy
         self.io = io
         self.allow_edit = allow_edit
         self.cancel_event = cancel_event
+        self.project_context = project_context
+        self.checkpoints = checkpoints
+        self._instructions_seen: set[str] = set()
 
     async def execute(self, call: ToolCall) -> ToolResult:
         # The tool modules import their input schemas from this package.
@@ -142,11 +150,25 @@ class LocalTools:
         decision, target = self.policy.authorize(
             call.name, arguments, workspace=self.workspace
         )
-        if target is None:
+        if target is None or decision == "deny":
             return ToolResult(f"Permission denied for {call.name}.", is_error=True)
         relative = target.relative_to(self.workspace.root).as_posix()
+        instructions = ""
+        if self.project_context is not None:
+            instructions = self.project_context.instructions_for(relative)
+            if instructions in self._instructions_seen:
+                instructions = ""
+            elif instructions:
+                self._instructions_seen.add(instructions)
+                if call.name == "edit_file":
+                    return ToolResult(
+                        instructions + "\nApply these instructions and retry the edit.",
+                        is_error=True,
+                    )
         if decision == "ask":
             match arguments:
+                case ListFilesInput():
+                    description = f"List workspace directory {relative}?"
                 case ReadFileInput():
                     description = f"Read potentially sensitive file {relative}?"
                 case SearchTextInput():
@@ -179,17 +201,54 @@ class LocalTools:
 
         match arguments:
             case ListFilesInput():
-                return await asyncio.to_thread(list_files, self.workspace, arguments)
+                result = await asyncio.to_thread(list_files, self.workspace, arguments)
+                return (
+                    replace(result, content=instructions + "\n" + result.content)
+                    if instructions
+                    else result
+                )
             case ReadFileInput():
-                return await asyncio.to_thread(read_file, self.workspace, arguments)
+                result = await asyncio.to_thread(read_file, self.workspace, arguments)
+                return (
+                    replace(result, content=instructions + "\n" + result.content)
+                    if instructions
+                    else result
+                )
             case SearchTextInput():
-                return await search_text(
+
+                def allowed(path):
+                    name = path.relative_to(self.workspace.root).as_posix()
+                    decisions = {
+                        self.policy.check(
+                            "read_file",
+                            ReadFileInput(path=name),
+                            workspace=self.workspace,
+                        ),
+                        self.policy.check(
+                            "search_text",
+                            SearchTextInput(path=name, pattern=arguments.pattern),
+                            workspace=self.workspace,
+                        ),
+                    }
+                    return decisions == {"allow"} or (
+                        decision == "ask" and path == target and "deny" not in decisions
+                    )
+
+                result = await search_text(
                     self.workspace,
                     arguments,
                     include_sensitive=self.policy.auto or decision == "ask",
+                    allow_file=allowed if self.policy.rules else None,
+                )
+                return (
+                    replace(result, content=instructions + "\n" + result.content)
+                    if instructions
+                    else result
                 )
             case EditFileInput():
-                return await asyncio.to_thread(edit_file, self.workspace, arguments)
+                return await asyncio.to_thread(
+                    edit_file, self.workspace, arguments, checkpoints=self.checkpoints
+                )
             case RunCommandInput():
                 arguments.cwd = relative
                 return await run_command(

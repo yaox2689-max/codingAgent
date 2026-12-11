@@ -102,13 +102,17 @@ def _install_run_fakes(monkeypatch, assembly: _Assembly):
     class FakeTools:
         def __init__(self, workspace, policy, io, **_kwargs):
             assembly.workspace = workspace
+            self.workspace = workspace
+            self.policy = policy
+            self.io = io
+            self.allow_edit = True
 
         async def execute(self, _call):
             raise AssertionError("No tool call expected")
 
     class FakeAgent:
         def __init__(
-            self, model, io, tool_definitions, execute_tool, max_steps=30
+            self, model, io, tool_definitions, execute_tool, max_steps=30, **_kwargs
         ):
             assembly.max_steps = max_steps
 
@@ -222,15 +226,18 @@ async def test_terminal_io_can_remember_all_edits(tmp_path, monkeypatch):
     approved = await terminal.approve(ApprovalRequest("edit_file", "Edit app.py?"))
 
     assert approved is True
-    assert policy.check(
-        "edit_file",
-        EditFileInput(
-            path="app.py",
-            old_text="value = 1",
-            new_text="value = 2",
-            expected_sha256="0" * 64,
-        ),
-    ) == "allow"
+    assert (
+        policy.check(
+            "edit_file",
+            EditFileInput(
+                path="app.py",
+                old_text="value = 1",
+                new_text="value = 2",
+                expected_sha256="0" * 64,
+            ),
+        )
+        == "allow"
+    )
 
 
 @pytest.mark.asyncio
@@ -270,4 +277,4 @@ def test_installed_console_script_displays_help():
     )
 
     assert result.returncode == 0
-    assert "{run,review}" in result.stdout
+    assert "{run,chat,sessions,review}" in result.stdout

@@ -1,25 +1,43 @@
 import argparse
 import asyncio
+import json
 import os
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, TextIO
 
 from rich.console import Console
 
-from coding_agent.agent import AgentResult, CodingAgent, ToolCall, ToolResult
-from coding_agent.context import truncate_utf8_for_model
+from coding_agent.agent import (
+    AgentResult,
+    AgentState,
+    CodingAgent,
+    ToolCall,
+    ToolResult,
+)
+from coding_agent.checkpoints import CheckpointError, CheckpointManager
+from coding_agent.compaction import (
+    ContextLimitError,
+    compact_context,
+    repair_interrupted_tools,
+)
+from coding_agent.configuration import ProjectContext, Settings, load_settings
+from coding_agent.context import initial_messages, truncate_utf8_for_model
 from coding_agent.deepseek import DeepSeekClient, DeepSeekError
+from coding_agent.extensions import ExtensionTools
 from coding_agent.permissions import (
     ApprovalRequest,
     PermissionPolicy,
     is_sensitive_path,
 )
 from coding_agent.prompts import development_prompt, review_prompt
-from coding_agent.tools import LocalTools, tool_definitions
+from coding_agent.sessions import SessionError, SessionStore
+from coding_agent.tools import LocalTools, ReadFileInput, tool_definitions
 from coding_agent.workspace import Workspace
 
 _REVIEW_SCOPE_LIMIT = 128 * 1024
@@ -76,14 +94,33 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="Run a coding task")
+    chat = commands.add_parser("chat", help="Start an interactive coding session")
     run.add_argument("prompt", nargs="?", help="Coding task to run")
-    run.add_argument("--auto", action="store_true", help="Enable automatic approvals")
-    run.add_argument(
-        "--model", default="deepseek-flash", help="DeepSeek model to use"
+    chat.add_argument("prompt", nargs="?", help="Optional first task in the session")
+    for command in (run, chat):
+        command.add_argument(
+            "--auto", action="store_true", help="Enable automatic approvals"
+        )
+        command.add_argument(
+            "--model",
+            help="DeepSeek model (default deepseek-flash, or the resumed model)",
+        )
+        command.add_argument(
+            "--max-steps", type=int, default=30, help="Maximum model steps per task"
+        )
+        command.add_argument(
+            "--context-budget-chars",
+            type=int,
+            help="Context character budget (minimum 8000)",
+        )
+    chat.add_argument(
+        "--resume",
+        nargs="?",
+        const="latest",
+        metavar="ID",
+        help="Resume a local session, or the most recent one",
     )
-    run.add_argument(
-        "--max-steps", type=int, default=30, help="Maximum number of model steps"
-    )
+    commands.add_parser("sessions", help="List saved sessions in the current workspace")
 
     review = commands.add_parser("review", help="Review changes in the Git repository")
     scope = review.add_mutually_exclusive_group()
@@ -97,8 +134,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def async_main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "sessions":
+        try:
+            for row in SessionStore(Workspace(Path.cwd())).list_sessions():
+                when = datetime.fromtimestamp(row["updated"]).strftime("%Y-%m-%d %H:%M")
+                print(f"{row['id']}  {when}  {row['model']}")
+            return 0
+        except (OSError, ValueError, OverflowError, SessionError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     if args.command == "review":
         return await _review_command(args)
+    if args.max_steps < 1 or (
+        args.context_budget_chars is not None and args.context_budget_chars < 8000
+    ):
+        print(
+            "Step limit must be positive and context budget must be at least 8000.",
+            file=sys.stderr,
+        )
+        return 2
     return await _run_command(args)
 
 
@@ -154,6 +208,7 @@ def collect_review_scope(
         )
 
     protected = set(sensitive_tracked)
+    policy = PermissionPolicy(rules=load_settings(workspace).permissions)
     safe_tracked = [path for path in tracked if path not in protected]
     diff = (
         _git_text(
@@ -166,11 +221,23 @@ def collect_review_scope(
         if safe_tracked
         else ""
     )
-    sensitive = list(sensitive_tracked)
+    sensitive = sorted(protected)
     all_paths = list(tracked)
     if base is None and not staged:
         untracked_names = _untracked_names(workspace)
         safe_untracked, sensitive_untracked = _partition_sensitive(untracked_names)
+        restricted = [
+            path
+            for path in safe_untracked
+            if policy.check(
+                "read_file",
+                ReadFileInput(path=path),
+                workspace=workspace,
+            )
+            != "allow"
+        ]
+        safe_untracked = [path for path in safe_untracked if path not in restricted]
+        sensitive_untracked.extend(restricted)
         untracked = _untracked_text_diff(workspace, safe_untracked)
         diff = diff + ("\n" if diff and untracked else "") + untracked
         sensitive.extend(sensitive_untracked)
@@ -222,6 +289,7 @@ def _git_bytes(
             result = subprocess.run(
                 [
                     "git",
+                    "--literal-pathspecs",
                     "--no-optional-locks",
                     "-c",
                     "core.fsmonitor=false",
@@ -256,9 +324,9 @@ def _git_bytes(
 def _git_text(
     workspace: Workspace, *arguments: str, max_output_bytes: int | None = None
 ) -> str:
-    return _git_bytes(
-        workspace, *arguments, max_output_bytes=max_output_bytes
-    ).decode("utf-8", "replace")
+    return _git_bytes(workspace, *arguments, max_output_bytes=max_output_bytes).decode(
+        "utf-8", "replace"
+    )
 
 
 def _git_paths(
@@ -268,6 +336,7 @@ def _git_paths(
     tokens = raw.split(b"\0")
     paths: list[str] = []
     sensitive: list[str] = []
+    policy = PermissionPolicy(rules=load_settings(workspace).permissions)
     index = 0
     while index < len(tokens) and tokens[index]:
         status = tokens[index].decode("ascii", "replace")
@@ -280,7 +349,16 @@ def _git_paths(
         ]
         index += count
         paths.extend(group)
-        if any(is_sensitive_path(Path(path)) for path in group):
+        if any(
+            is_sensitive_path(Path(path))
+            or policy.check(
+                "read_file",
+                ReadFileInput(path=path),
+                workspace=workspace,
+            )
+            != "allow"
+            for path in group
+        ):
             sensitive.extend(group)
     return paths, sensitive
 
@@ -352,49 +430,329 @@ async def _run_command(args: argparse.Namespace) -> int:
         return 2
 
     task = args.prompt
-    if task is None:
-        try:
-            task = input("Task: ").strip()
-        except EOFError:
-            task = ""
-    if not task:
-        print("A non-empty coding task is required.", file=sys.stderr)
-        return 2
+    if args.command == "run":
+        if task is None:
+            try:
+                task = input("Task: ").strip()
+            except EOFError:
+                task = ""
+        if not task:
+            print("A non-empty coding task is required.", file=sys.stderr)
+            return 2
 
-    workspace = Workspace(Path.cwd())
-    policy = PermissionPolicy(auto=args.auto)
-    io = TerminalIO(policy)
-    if args.auto:
-        io.console.print(
-            "Warning: --auto allows model-requested writes and shell commands "
-            "with your current user permissions.",
-            style="bold yellow",
-            markup=False,
-        )
-    model = DeepSeekClient(api_key=api_key, model=args.model)
-    local_tools = LocalTools(workspace, policy, io, allow_edit=True)
-    agent = CodingAgent(
-        model,
-        io,
-        tool_definitions(include_edit=True),
-        local_tools.execute,
-        max_steps=args.max_steps,
-    )
+    io = None
+    extensions = None
     try:
-        result = await agent.run(
-            task,
-            development_prompt(),
-            workspace_summary=workspace.summary(),
+        workspace = Workspace(Path.cwd())
+        settings = load_settings(workspace)
+        if args.context_budget_chars is not None:
+            settings.context_budget_chars = args.context_budget_chars
+        policy = (
+            PermissionPolicy(auto=args.auto, rules=settings.permissions)
+            if settings.permissions
+            else PermissionPolicy(auto=args.auto)
         )
-    except DeepSeekError as exc:
+        context = ProjectContext(workspace, policy)
+        store = SessionStore(workspace)
+        resume = getattr(args, "resume", None)
+        identifier = store.latest() if resume == "latest" else resume
+        identifier = identifier or store.create(args.model or "deepseek-flash")
+        with ExitStack() as stack:
+            stack.enter_context(store.lock(identifier))
+            state, saved_model = store.load(identifier)
+            model_name = args.model or saved_model
+            system_prompt = _project_prompt(context)
+            if resume:
+                repair_interrupted_tools(state)
+                state.messages = [
+                    {"role": "system", "content": system_prompt},
+                    *[
+                        message
+                        for message in state.messages
+                        if message["role"] != "system"
+                    ],
+                ]
+                state.verification_command = None
+                state.workspace_dirty |= bool(state.changed_files)
+                state.messages.append(
+                    {
+                        "role": "user",
+                        "content": "Session resumed. Inspect current files before relying on earlier evidence.\n"
+                        + workspace.summary(),
+                    }
+                )
+            else:
+                state.messages = list(
+                    initial_messages(system_prompt, workspace.summary())
+                )
+            io = TerminalIO(policy)
+            io.console.print(f"Session: {identifier}", markup=False)
+            if args.auto:
+                io.console.print(
+                    "Warning: --auto allows model-requested writes and shell commands "
+                    "with your current user permissions.",
+                    style="bold yellow",
+                    markup=False,
+                )
+            model = DeepSeekClient(api_key=api_key, model=model_name)
+            checkpoints = CheckpointManager(store, identifier, workspace)
+            recovered = checkpoints.recover()
+            if recovered:
+                state.workspace_dirty = True
+                state.changed_files.update(recovered)
+                state.messages.append(
+                    {
+                        "role": "user",
+                        "content": "Recovered interrupted file operations. Inspect and verify: "
+                        + ", ".join(recovered),
+                    }
+                )
+            local_tools = LocalTools(
+                workspace,
+                policy,
+                io,
+                allow_edit=True,
+                project_context=context,
+                checkpoints=checkpoints,
+            )
+            extensions = ExtensionTools(local_tools, settings, context, model)
+
+            def save(current: AgentState) -> None:
+                store.save(identifier, current, model_name)
+
+            def starting_server() -> None:
+                state.workspace_dirty = True
+                save(state)
+
+            try:
+                await extensions.connect(on_launch=starting_server)
+                agent = CodingAgent(
+                    model,
+                    io,
+                    extensions.definitions,
+                    extensions.execute,
+                    max_steps=args.max_steps,
+                    on_state=save,
+                    context_budget_chars=settings.context_budget_chars,
+                )
+                agent.workspace_dirty_on_start = state.workspace_dirty
+                if args.command == "chat":
+                    return await _chat(
+                        agent,
+                        workspace,
+                        io,
+                        task,
+                        state=state,
+                        context=context,
+                        checkpoints=checkpoints,
+                        settings=settings,
+                        save=save,
+                    )
+                checkpoints.begin_turn(task)
+                result = await agent.run(
+                    task, system_prompt, workspace_summary=workspace.summary()
+                )
+                return _exit_code(result, sys.stderr)
+            finally:
+                await extensions.close()
+    except (
+        DeepSeekError,
+        SessionError,
+        CheckpointError,
+        ContextLimitError,
+        OSError,
+        ValueError,
+    ) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except asyncio.CancelledError:
         print("Cancelled.", file=sys.stderr)
         return 130
     finally:
-        io.finish_output()
-    return _exit_code(result, sys.stderr)
+        if io is not None:
+            io.finish_output()
+
+
+def _project_prompt(context: ProjectContext) -> str:
+    prompt = development_prompt()
+    instructions = context.instructions_for(".")
+    if instructions:
+        prompt += "\n\n" + instructions
+    catalog = context.skill_catalog()
+    if catalog:
+        prompt += (
+            "\n\nAvailable project skills. Use load_skill to read a workflow.\n"
+            + catalog
+        )
+    return prompt
+
+
+async def _chat(
+    agent: CodingAgent,
+    workspace: Workspace,
+    io: TerminalIO,
+    task: str | None,
+    *,
+    state: AgentState,
+    context: ProjectContext,
+    checkpoints: CheckpointManager,
+    settings: Settings,
+    save: Callable[[AgentState], None],
+) -> int:
+    system_prompt = _project_prompt(context)
+    save(state)
+    io.console.print("Interactive session. Type /help for commands.", markup=False)
+    while True:
+        if task is None:
+            try:
+                task = io.input_fn("You: ")
+            except EOFError:
+                break
+
+        match task.strip():
+            case "/exit":
+                break
+            case "/help":
+                io.console.print(
+                    "/help  Show commands\n"
+                    "/clear Clear conversation history\n"
+                    "/compact Summarize earlier context\n"
+                    "/skills List project skills\n"
+                    "/skill NAME [arguments] Run a project workflow\n"
+                    "/checkpoints List saved file checkpoints\n"
+                    "/rewind ID Restore file edits after confirmation\n"
+                    "/exit  End the session",
+                    markup=False,
+                )
+            case "/clear":
+                system_prompt = _project_prompt(context)
+                state = AgentState(
+                    list(initial_messages(system_prompt, workspace.summary())),
+                    workspace_dirty=state.workspace_dirty,
+                    changed_files=state.changed_files.copy(),
+                )
+                io.console.print("Conversation cleared.", markup=False)
+                if state.workspace_dirty:
+                    print("The latest changes are unverified.", file=sys.stderr)
+                save(state)
+            case "/compact":
+                try:
+                    await compact_context(
+                        state, agent.model, budget_chars=settings.context_budget_chars
+                    )
+                    save(state)
+                    io.console.print("Earlier context summarized.", markup=False)
+                except (DeepSeekError, ContextLimitError) as exc:
+                    print(str(exc), file=sys.stderr)
+            case "/skills":
+                io.console.print(
+                    context.skill_catalog() or "No project skills found.", markup=False
+                )
+            case "/checkpoints":
+                for checkpoint in checkpoints.list_checkpoints():
+                    io.console.print(
+                        f"{checkpoint['id']}  {checkpoint['task']}  {', '.join(checkpoint['files'])}",
+                        markup=False,
+                    )
+            case rewind if rewind.startswith("/rewind "):
+                try:
+                    identifier = rewind.split(maxsplit=1)[1]
+                    answer = (
+                        io.input_fn("Restore checkpoint file edits? [y/N]: ")
+                        .strip()
+                        .casefold()
+                    )
+                    if answer in {"y", "yes"}:
+                        state.workspace_dirty = True
+                        state.verification_command = None
+                        save(state)
+                        paths = checkpoints.rewind(identifier)
+                        state.changed_files.update(paths)
+                        state.messages.append(
+                            {
+                                "role": "user",
+                                "content": f"File checkpoint {identifier} restored. Re-read and verify these files: {', '.join(paths)}",
+                            }
+                        )
+                        save(state)
+                        io.console.print(
+                            "Restored files. Verification is pending.", markup=False
+                        )
+                except (CheckpointError, EOFError) as exc:
+                    print(str(exc), file=sys.stderr)
+            case prompt if prompt:
+                try:
+                    if prompt.startswith("/skill "):
+                        parts = prompt.split(maxsplit=2)
+                        skill_id = f"manual-skill-{len(state.messages)}"
+                        skill_arguments = json.dumps(
+                            {
+                                "name": parts[1],
+                                "arguments": parts[2] if len(parts) == 3 else "",
+                            }
+                        )
+                        state.messages.extend(
+                            [
+                                {"role": "user", "content": prompt},
+                                {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": skill_id,
+                                            "type": "function",
+                                            "function": {
+                                                "name": "load_skill",
+                                                "arguments": skill_arguments,
+                                            },
+                                        }
+                                    ],
+                                },
+                            ]
+                        )
+                        save(state)
+                        skill = await agent.execute_tool(
+                            ToolCall(skill_id, "load_skill", skill_arguments)
+                        )
+                        state.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": skill_id,
+                                "content": skill.content,
+                            }
+                        )
+                        if skill.workspace_may_have_changed:
+                            state.workspace_dirty = True
+                            state.verification_command = None
+                        save(state)
+                        if skill.is_error:
+                            await io.show_tool_result(skill)
+                            task = None
+                            continue
+                        prompt = skill.content
+                    elif prompt.startswith("/"):
+                        io.console.print("Unknown command. Type /help.", markup=False)
+                        task = None
+                        continue
+                    checkpoints.begin_turn(prompt)
+                    result = await agent.run_turn(prompt, state)
+                except (DeepSeekError, ContextLimitError, ValueError) as exc:
+                    io.finish_output()
+                    print(str(exc), file=sys.stderr)
+                else:
+                    io.finish_output()
+                    _exit_code(result, sys.stderr)
+                finally:
+                    repair_interrupted_tools(state)
+                    save(state)
+                    io.policy.reset_edit_approval()
+
+        task = None
+
+    if state.workspace_dirty:
+        print("The latest changes are unverified.", file=sys.stderr)
+        return 1
+    return 0
 
 
 async def _review_command(args: argparse.Namespace) -> int:
@@ -405,20 +763,24 @@ async def _review_command(args: argparse.Namespace) -> int:
 
     workspace = Workspace(Path.cwd())
     try:
+        settings = load_settings(workspace)
         diff_scope = await asyncio.to_thread(
             collect_review_scope,
             workspace,
             staged=args.staged,
             base=args.base,
         )
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
-    policy = PermissionPolicy()
+    policy = PermissionPolicy(rules=settings.permissions)
     io = TerminalIO(policy)
     model = DeepSeekClient(api_key=api_key, model="deepseek-flash")
-    local_tools = LocalTools(workspace, policy, io, allow_edit=False)
+    context = ProjectContext(workspace, policy)
+    local_tools = LocalTools(
+        workspace, policy, io, allow_edit=False, project_context=context
+    )
     scoped = args.staged or args.base is not None
 
     async def execute_review_tool(call: ToolCall) -> ToolResult:
@@ -442,17 +804,21 @@ async def _review_command(args: argparse.Namespace) -> int:
         execute_review_tool,
         max_steps=30,
     )
+    agent.context_budget_chars = settings.context_budget_chars
     try:
+        prompt = review_prompt(diff_scope)
+        if not scoped:
+            prompt += "\n\n" + context.instructions_for(".")
         result = await agent.run(
             "Review the selected changes and report only actionable findings.",
-            review_prompt(diff_scope),
+            prompt,
             workspace_summary=(
                 f"Workspace: {workspace.root}\nReview uses an immutable Git scope."
                 if scoped
                 else workspace.summary()
             ),
         )
-    except DeepSeekError as exc:
+    except (DeepSeekError, ContextLimitError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except asyncio.CancelledError:

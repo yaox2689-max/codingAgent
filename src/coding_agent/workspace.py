@@ -25,6 +25,13 @@ class Workspace:
         resolved = candidate.resolve(strict=False)
         if not resolved.is_relative_to(self.root):
             raise ValueError("Path is outside the workspace.")
+        for value in (path, resolved.relative_to(self.root)):
+            parts = tuple(part.casefold() for part in value.parts)
+            if any(
+                parts[index : index + 2] == (".coding-agent", "state")
+                for index in range(len(parts))
+            ):
+                raise ValueError("Agent session state is private to the runtime.")
         if for_write:
             if any(
                 part.casefold() == ".git" for part in (*path.parts, *resolved.parts)

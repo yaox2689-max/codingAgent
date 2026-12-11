@@ -52,10 +52,11 @@ def truncate_utf8_for_model(
 
 
 def initial_messages(
-    system_prompt: str, workspace_summary: str, task: str
+    system_prompt: str, workspace_summary: str | None, task: str | None = None
 ) -> list[dict[str, str]]:
-    return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": workspace_summary},
-        {"role": "user", "content": task},
-    ]
+    messages = [{"role": "system", "content": system_prompt}]
+    if workspace_summary is not None:
+        messages.append({"role": "user", "content": workspace_summary})
+    if task is not None:
+        messages.append({"role": "user", "content": task})
+    return messages

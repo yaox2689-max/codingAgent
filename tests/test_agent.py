@@ -1,7 +1,13 @@
 import pytest
 from fakes import FakeIO, FakeModel, ScriptedExecutor, assistant_turn
 
-from coding_agent.agent import AgentResult, CodingAgent, ToolCall, ToolResult
+from coding_agent.agent import (
+    AgentResult,
+    AgentState,
+    CodingAgent,
+    ToolCall,
+    ToolResult,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -20,6 +26,45 @@ async def test_text_only_turn_finishes_verified_when_nothing_changed():
             {"role": "system", "content": "You are a coding assistant."},
             {"role": "user", "content": "Check the project."},
         ]
+    ]
+
+
+async def test_follow_up_still_requires_verification_after_previous_turn_hit_step_limit():
+    edit = ToolCall("edit-1", "edit_file", "{}")
+    verify = ToolCall("verify-1", "run_command", "{}")
+    model = FakeModel(
+        [
+            assistant_turn(tool_calls=(edit,)),
+            assistant_turn("The edit is done."),
+            assistant_turn("Still done."),
+            assistant_turn("It was already verified."),
+            assistant_turn(tool_calls=(verify,)),
+            assistant_turn("Tests passed."),
+        ]
+    )
+    io = FakeIO()
+    agent = CodingAgent(
+        model,
+        io,
+        [],
+        ScriptedExecutor(
+            [
+                ToolResult("edited", changed_files=("app.py",)),
+                ToolResult("1 passed", verification_command="pytest -q"),
+            ]
+        ),
+        max_steps=3,
+    )
+    state = AgentState([{"role": "system", "content": "Verify edits."}])
+
+    first = await agent.run_turn("Edit app.py.", state)
+    second = await agent.run_turn("Verify the edit.", state)
+
+    assert first.status == "failed"
+    assert second == AgentResult("Tests passed.", "verified", ("app.py",), "pytest -q")
+    assert io.texts == ["Tests passed."]
+    assert "The edit is done." not in [
+        message.get("content") for message in model.messages[3]
     ]
 
 
@@ -323,9 +368,11 @@ async def test_shell_only_change_requires_later_verification():
 
 async def test_streamed_completion_claims_are_hidden_until_verification_gate_accepts():
     edit = ToolCall("edit-1", "edit_file", "{}")
+    read = ToolCall("read-1", "read_file", "{}")
     turns = iter(
         [
             assistant_turn(tool_calls=(edit,)),
+            assistant_turn("All tests passed. I will inspect the file.", (read,)),
             assistant_turn("All tests passed."),
             assistant_turn("The fix is verified."),
             assistant_turn("Everything succeeded."),
@@ -345,7 +392,9 @@ async def test_streamed_completion_claims_are_hidden_until_verification_gate_acc
         StreamingModel(),
         io,
         [],
-        ScriptedExecutor([ToolResult("edited", changed_files=("app.py",))]),
+        ScriptedExecutor(
+            [ToolResult("edited", changed_files=("app.py",)), ToolResult("source")]
+        ),
     )
 
     result = await agent.run("Fix the app.", "Be careful.")

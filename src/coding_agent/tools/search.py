@@ -3,7 +3,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from fnmatch import fnmatchcase
 from itertools import islice
 from pathlib import Path
@@ -28,7 +28,11 @@ class _BinaryFileError(ValueError):
 
 
 async def search_text(
-    workspace: Workspace, input: SearchTextInput, *, include_sensitive: bool = False
+    workspace: Workspace,
+    input: SearchTextInput,
+    *,
+    include_sensitive: bool = False,
+    allow_file: Callable[[Path], bool] | None = None,
 ) -> ToolResult:
     try:
         path = workspace.resolve(input.path)
@@ -49,7 +53,7 @@ async def search_text(
             include_sensitive = False
 
         rg = shutil.which("rg")
-        if rg is not None:
+        if rg is not None and allow_file is None:
             try:
                 return await _search_rg(
                     rg, workspace, relative, input, include_sensitive
@@ -57,7 +61,7 @@ async def search_text(
             except FileNotFoundError:
                 pass  # The executable may have disappeared since discovery.
         return await asyncio.to_thread(
-            _search_python, workspace, path, input, include_sensitive
+            _search_python, workspace, path, input, include_sensitive, allow_file
         )
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return ToolResult(str(exc), is_error=True)
@@ -200,13 +204,19 @@ async def _read_errors(stream: asyncio.StreamReader) -> str:
 
 
 def _search_python(
-    workspace: Workspace, path: Path, input: SearchTextInput, include_sensitive: bool
+    workspace: Workspace,
+    path: Path,
+    input: SearchTextInput,
+    include_sensitive: bool,
+    allow_file: Callable[[Path], bool] | None = None,
 ) -> ToolResult:
     try:
         pattern = re.compile(input.pattern)
     except (re.error, OverflowError, RecursionError) as exc:
         return ToolResult(f"Invalid regex: {exc}", is_error=True)
     paths = (path,) if path.is_file() else _discover(workspace, path, sys.maxsize)
+    if allow_file is not None:
+        paths = (candidate for candidate in paths if allow_file(candidate))
     matches = _python_matches(
         workspace, paths, pattern, input, path if include_sensitive else None
     )

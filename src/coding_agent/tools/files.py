@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ast
 import codecs
 import difflib
@@ -12,11 +14,15 @@ from collections.abc import Iterator
 from itertools import islice
 from pathlib import Path
 from threading import Lock
+from typing import TYPE_CHECKING
 
 from coding_agent.agent import ToolResult
 from coding_agent.context import truncate_utf8_for_model
 from coding_agent.tools import EditFileInput, ListFilesInput, ReadFileInput
 from coding_agent.workspace import Workspace
+
+if TYPE_CHECKING:
+    from coding_agent.checkpoints import CheckpointManager
 
 _SKIP = {
     ".git",
@@ -44,6 +50,11 @@ def _scan(directory: Path, depth: int) -> Iterator[Path]:
         entries = sorted(scan, key=lambda entry: entry.name)
     for entry in entries:
         path = Path(entry.path)
+        if (
+            path.parent.name.casefold() == ".coding-agent"
+            and entry.name.casefold() == "state"
+        ):
+            continue
         if entry.name.casefold() in _SKIP or entry.is_symlink() or path.is_junction():
             continue
         if entry.is_file(follow_symlinks=False):
@@ -163,7 +174,16 @@ def _read_text(stream: io.BufferedReader, input: ReadFileInput) -> ToolResult:
     return ToolResult(header + marker + output[:space].decode("utf-8", errors="ignore"))
 
 
-def edit_file(workspace: Workspace, input: EditFileInput) -> ToolResult:
+def edit_file(
+    workspace: Workspace,
+    input: EditFileInput,
+    *,
+    checkpoints: CheckpointManager | None = None,
+) -> ToolResult:
+    from coding_agent.checkpoints import CheckpointError
+    from coding_agent.sessions import sync_directory
+
+    changed: tuple[str, ...] = ()
     try:
         path = workspace.resolve(input.path, for_write=True)
         source = _edit_source(path)
@@ -219,6 +239,7 @@ def edit_file(workspace: Workspace, input: EditFileInput) -> ToolResult:
                 temporary = Path(stream.name)
                 stream.write(candidate)
                 stream.flush()
+                os.fsync(stream.fileno())
             with _REPLACE_LOCK:
                 # Recheck after staging while excluding other replacements in this process.
                 if (
@@ -230,8 +251,27 @@ def edit_file(workspace: Workspace, input: EditFileInput) -> ToolResult:
                     )
                 if source is not None and os.name != "nt":
                     temporary.chmod(source[1])
+                if checkpoints is not None:
+                    checkpoints.before_edit(relative, expected_after=candidate)
+                    try:
+                        valid = (
+                            workspace.resolve(input.path, for_write=True) == path
+                            and _edit_source(path) == source
+                        )
+                    except (OSError, ValueError):
+                        valid = False
+                    if not valid:
+                        checkpoints.cancel_edit(relative)
+                        return ToolResult(
+                            "File changed during checkpoint creation. Re-read and retry.",
+                            is_error=True,
+                        )
                 os.replace(temporary, path)
                 temporary = None
+                changed = (relative,)
+                sync_directory(path.parent)
+                if checkpoints is not None:
+                    checkpoints.after_edit(relative)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -239,8 +279,8 @@ def edit_file(workspace: Workspace, input: EditFileInput) -> ToolResult:
             f"SHA-256: {digest}\n{diff}", _EDIT_RESULT_LIMIT
         )
         return ToolResult(output, changed_files=(relative,))
-    except (OSError, ValueError) as exc:
-        return ToolResult(str(exc), is_error=True)
+    except (OSError, ValueError, CheckpointError) as exc:
+        return ToolResult(str(exc), is_error=True, changed_files=changed)
 
 
 def _edit_source(path: Path) -> tuple[bytes, int] | None:

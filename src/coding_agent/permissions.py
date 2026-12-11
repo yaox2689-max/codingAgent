@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from coding_agent.configuration import PermissionRule
 from coding_agent.tools import (
     EditFileInput,
     ListFilesInput,
@@ -44,8 +45,11 @@ class ApprovalRequest:
 
 
 class PermissionPolicy:
-    def __init__(self, auto: bool = False) -> None:
+    def __init__(
+        self, auto: bool = False, *, rules: list[PermissionRule] | None = None
+    ) -> None:
         self.auto = auto
+        self.rules = rules or []
         self._allow_edits = False
 
     def check(
@@ -90,18 +94,61 @@ class PermissionPolicy:
         except (OSError, ValueError):
             return "deny", None
 
+        relative = resolved.relative_to(workspace.root).as_posix()
+        command = arguments.command if isinstance(arguments, RunCommandInput) else ""
+        decision = self.decide(tool_name, relative, command, default=decision)
+        if tool_name == "search_text" and resolved.is_file():
+            read_decision = self.decide("read_file", relative, default="allow")
+            if read_decision in {"deny", "ask"}:
+                decision = read_decision
+        if decision == "deny":
+            return "deny", None
+        if (
+            tool_name == "edit_file"
+            and relative.casefold() == ".coding-agent/settings.toml"
+        ):
+            return "ask", resolved
         if reads_file and (
             is_sensitive_path(Path(path))
             or is_sensitive_path(resolved.relative_to(workspace.root))
         ):
-            decision = "ask"
-        return ("allow" if self.auto else decision), resolved
+            explicit_ask = any(
+                rule.action == "ask" and rule.matches(tool_name, relative, command)
+                for rule in self.rules
+            )
+            return ("allow" if self.auto and not explicit_ask else "ask"), resolved
+        return decision, resolved
+
+    def decide(
+        self,
+        tool: str,
+        path: str = ".",
+        command: str = "",
+        *,
+        default: Decision = "ask",
+    ) -> Decision:
+        actions = {
+            rule.action for rule in self.rules if rule.matches(tool, path, command)
+        }
+        for action in ("deny", "ask", "allow"):
+            if action in actions:
+                return action
+        return "allow" if self.auto else default
 
     def remember_all_edits(self) -> None:
         self._allow_edits = True
 
+    def reset_edit_approval(self) -> None:
+        self._allow_edits = False
+
 
 def is_sensitive_path(path: Path) -> bool:
+    parts = tuple(part.casefold() for part in path.parts)
+    if any(
+        parts[index : index + 2] == (".coding-agent", "state")
+        for index in range(len(parts))
+    ):
+        return True
     return any(
         (name := part.casefold()) in _SENSITIVE_NAMES
         or name == ".env"

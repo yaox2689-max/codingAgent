@@ -11,6 +11,7 @@ dist/
 *.egg-info/
 .superpowers/
 .idea/
+.coding-agent/state/
 
 # Local environment files
 .env

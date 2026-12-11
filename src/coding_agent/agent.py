@@ -2,6 +2,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from coding_agent.compaction import (
+    compact_context,
+    context_size,
+    repair_interrupted_tools,
+)
 from coding_agent.context import initial_messages
 
 _VERIFICATION_REMINDER = (
@@ -89,12 +94,18 @@ class CodingAgent:
         tool_definitions: list[dict[str, Any]],
         execute_tool: Callable[[ToolCall], Awaitable[ToolResult]],
         max_steps: int = 30,
+        *,
+        on_state: Callable[[AgentState], None] | None = None,
+        context_budget_chars: int = 180_000,
     ) -> None:
         self.model = model
         self.io = io
         self.tool_definitions = tool_definitions
         self.execute_tool = execute_tool
         self.max_steps = max_steps
+        self.on_state = on_state
+        self.context_budget_chars = context_budget_chars
+        self.workspace_dirty_on_start = False
 
     async def run(
         self,
@@ -103,49 +114,72 @@ class CodingAgent:
         *,
         workspace_summary: str | None = None,
     ) -> AgentResult:
-        state = AgentState(
-            messages=(
-                initial_messages(system_prompt, workspace_summary, task)
-                if workspace_summary is not None
-                else [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": task},
-                ]
-            )
-        )
-        for _ in range(self.max_steps):
-            streamed = False
-            buffered_text: list[str] = []
+        state = AgentState(list(initial_messages(system_prompt, workspace_summary)))
+        state.workspace_dirty = self.workspace_dirty_on_start
+        return await self.run_turn(task, state)
 
-            async def on_text(
-                text: str, buffered_text: list[str] = buffered_text
-            ) -> None:
+    async def run_turn(self, task: str, state: AgentState) -> AgentResult:
+        repair_interrupted_tools(state)
+        try:
+            return await self._run_turn(task, state)
+        finally:
+            repair_interrupted_tools(state)
+            self._save(state)
+
+    def _save(self, state: AgentState) -> None:
+        if self.on_state is not None:
+            self.on_state(state)
+
+    async def _run_turn(self, task: str, state: AgentState) -> AgentResult:
+        state.messages.append({"role": "user", "content": task})
+        state.last_call = None
+        state.consecutive_calls = 0
+        state.verification_reminders = 0
+        self._save(state)
+        for _ in range(self.max_steps):
+            if (
+                context_size(state.messages) + context_size(self.tool_definitions)
+                > self.context_budget_chars
+            ):
+                await compact_context(
+                    state,
+                    self.model,
+                    budget_chars=self.context_budget_chars
+                    - context_size(self.tool_definitions),
+                )
+                self._save(state)
+            streamed = False
+
+            async def on_text(text: str) -> None:
                 nonlocal streamed
                 streamed = True
-                if state.workspace_dirty and state.verification_command is None:
-                    buffered_text.append(text)
-                else:
+                if not state.workspace_dirty:
                     await self.io.write_text(text)
 
             turn = await self.model.complete(
                 state.messages, self.tool_definitions, on_text=on_text
             )
-            state.messages.append(turn.message)
-            if not turn.tool_calls:
-                if state.workspace_dirty and state.verification_command is None:
-                    if state.verification_reminders < 2:
-                        state.messages.append(
-                            {"role": "user", "content": _VERIFICATION_REMINDER}
-                        )
-                        state.verification_reminders += 1
-                        continue
-                    await self.io.write_text(_UNVERIFIED_SUMMARY)
-                    return AgentResult(
-                        text=_UNVERIFIED_SUMMARY,
-                        status="unverified",
-                        changed_files=tuple(sorted(state.changed_files)),
-                        verification_command=None,
+            if not turn.tool_calls and state.workspace_dirty:
+                if state.verification_reminders < 2:
+                    state.messages.append(
+                        {"role": "user", "content": _VERIFICATION_REMINDER}
                     )
+                    state.verification_reminders += 1
+                    continue
+                state.messages.append(
+                    {"role": "assistant", "content": _UNVERIFIED_SUMMARY}
+                )
+                await self.io.write_text(_UNVERIFIED_SUMMARY)
+                return AgentResult(
+                    text=_UNVERIFIED_SUMMARY,
+                    status="unverified",
+                    changed_files=tuple(sorted(state.changed_files)),
+                    verification_command=None,
+                )
+
+            state.messages.append(turn.message)
+            self._save(state)
+            if not turn.tool_calls:
                 if turn.text and not streamed:
                     await self.io.write_text(turn.text)
                 return AgentResult(
@@ -155,11 +189,8 @@ class CodingAgent:
                     verification_command=state.verification_command,
                 )
 
-            if turn.text and not streamed:
+            if turn.text and not streamed and not state.workspace_dirty:
                 await self.io.write_text(turn.text)
-            elif buffered_text:
-                for text in buffered_text:
-                    await self.io.write_text(text)
 
             for call in turn.tool_calls:
                 await self.io.show_tool_call(call)
@@ -191,10 +222,13 @@ class CodingAgent:
                     state.verification_command = result.verification_command
                     state.workspace_dirty = False
                     state.verification_reminders = 0
+                self._save(state)
                 await self.io.show_tool_result(result)
 
+        limit_summary = f"Reached the maximum of {self.max_steps} model steps."
+        state.messages.append({"role": "assistant", "content": limit_summary})
         return AgentResult(
-            text=f"Reached the maximum of {self.max_steps} model steps.",
+            text=limit_summary,
             status="failed",
             changed_files=tuple(sorted(state.changed_files)),
             verification_command=state.verification_command,

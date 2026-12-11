@@ -25,6 +25,8 @@ async def run_command(
     input: RunCommandInput,
     on_output: OutputHandler | None = None,
     cancel_event: asyncio.Event | None = None,
+    *,
+    stdin_text: str | None = None,
 ) -> ToolResult:
     if cancel_event is not None and cancel_event.is_set():
         return ToolResult("Command cancelled before launch.", is_error=True)
@@ -37,18 +39,20 @@ async def run_command(
             )
         with ExitStack() as stack:
             job = stack.enter_context(WindowsJob()) if os.name == "nt" else None
-            return await _execute(cwd, input, on_output, cancel_event, job)
+            return await _execute(
+                cwd, input, on_output, cancel_event, job, stdin_text=stdin_text
+            )
     except (OSError, ValueError) as exc:
         return ToolResult(f"Command error: {str(exc)[:1024]}", is_error=True)
 
 
 async def _launch_shell(
-    command: str, cwd: Path, job: WindowsJob | None
+    command: str, cwd: Path, job: WindowsJob | None, pipe_stdin: bool = False
 ) -> asyncio.subprocess.Process:
     process = await asyncio.create_subprocess_shell(
         command,
         cwd=cwd,
-        stdin=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE if pipe_stdin else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED)
@@ -72,9 +76,15 @@ async def _execute(
     on_output: OutputHandler | None,
     cancel_event: asyncio.Event | None,
     job: WindowsJob | None,
+    *,
+    stdin_text: str | None = None,
 ) -> ToolResult:
     start = time.monotonic()
-    launching = asyncio.create_task(_launch_shell(input.command, cwd, job))
+    launching = asyncio.create_task(
+        _launch_shell(input.command, cwd, job, True)
+        if stdin_text is not None
+        else _launch_shell(input.command, cwd, job)
+    )
     try:
         process = await asyncio.shield(launching)
     except asyncio.CancelledError:
@@ -88,6 +98,8 @@ async def _execute(
         asyncio.create_task(_stream(process.stdout, capture, on_output)),
         asyncio.create_task(_stream(process.stderr, capture, on_output)),
     )
+    if stdin_text is not None:
+        readers += (asyncio.create_task(_write_stdin(process, stdin_text)),)
     completion = asyncio.gather(process.wait(), *readers)
     cancelled = (
         asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
@@ -128,6 +140,17 @@ async def _execute(
         else None,
         workspace_may_have_changed=True,
     )
+
+
+async def _write_stdin(process: asyncio.subprocess.Process, text: str) -> None:
+    assert process.stdin is not None
+    try:
+        process.stdin.write(text.encode("utf-8"))
+        await process.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        process.stdin.close()
 
 
 async def _stream(

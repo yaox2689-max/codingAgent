@@ -23,6 +23,37 @@ from coding_agent.tools.files import list_files, read_file
 from coding_agent.workspace import Workspace
 
 
+def test_edit_preserves_external_changes_during_checkpoint_journaling(tmp_path):
+    from coding_agent.checkpoints import CheckpointManager
+    from coding_agent.sessions import SessionStore
+
+    workspace = Workspace(tmp_path)
+    target = tmp_path / "app.txt"
+    target.write_bytes(b"original")
+    store = SessionStore(workspace)
+
+    class ConcurrentCheckpoint(CheckpointManager):
+        def before_edit(self, relative_path, expected_after=None):
+            super().before_edit(relative_path, expected_after)
+            target.write_bytes(b"user saved during checkpoint")
+
+    manager = ConcurrentCheckpoint(store, store.create("model"), workspace)
+    manager.begin_turn("Change a file")
+    result = files.edit_file(
+        workspace,
+        EditFileInput(
+            path="app.txt",
+            old_text="original",
+            new_text="agent change",
+            expected_sha256=hashlib.sha256(b"original").hexdigest(),
+        ),
+        checkpoints=manager,
+    )
+    assert result.is_error
+    assert target.read_bytes() == b"user saved during checkpoint"
+    assert manager.recover() == ()
+
+
 def test_discovery_filters_and_limits(tmp_path):
     for directory in [
         ".git",

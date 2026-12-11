@@ -32,9 +32,7 @@ def _repository(tmp_path):
     _git(tmp_path, "config", "user.email", "test@example.com")
     (tmp_path / ".gitignore").write_text(".pytest_cache/\n", encoding="utf-8")
     (tmp_path / "staged.py").write_text("value = 'base staged'\n", encoding="utf-8")
-    (tmp_path / "unstaged.py").write_text(
-        "value = 'base unstaged'\n", encoding="utf-8"
-    )
+    (tmp_path / "unstaged.py").write_text("value = 'base unstaged'\n", encoding="utf-8")
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-qm", "initial")
     return Workspace(tmp_path)
@@ -42,9 +40,7 @@ def _repository(tmp_path):
 
 def test_default_review_collects_staged_unstaged_and_untracked_text(tmp_path):
     workspace = _repository(tmp_path)
-    (tmp_path / "staged.py").write_text(
-        "value = 'staged marker'\n", encoding="utf-8"
-    )
+    (tmp_path / "staged.py").write_text("value = 'staged marker'\n", encoding="utf-8")
     _git(tmp_path, "add", "staged.py")
     (tmp_path / "unstaged.py").write_text(
         "value = 'unstaged marker'\n", encoding="utf-8"
@@ -117,9 +113,7 @@ def test_default_review_redacts_untracked_sensitive_file_before_prompt(tmp_path)
     marker = "DEFAULT_REVIEW_SECRET_MARKER"
     (tmp_path / ".env").write_text(f"TOKEN={marker}\n", encoding="utf-8")
 
-    prompt = review_prompt(
-        collect_review_scope(workspace, staged=False, base=None)
-    )
+    prompt = review_prompt(collect_review_scope(workspace, staged=False, base=None))
 
     assert marker not in prompt
     assert ".env" in prompt
@@ -169,9 +163,7 @@ def test_review_redacts_both_sides_when_sensitive_file_is_renamed(tmp_path):
     _git(tmp_path, "commit", "-qm", "add environment file")
     _git(tmp_path, "mv", ".env", "config.txt")
 
-    prompt = review_prompt(
-        collect_review_scope(workspace, staged=False, base=None)
-    )
+    prompt = review_prompt(collect_review_scope(workspace, staged=False, base=None))
 
     assert marker not in prompt
     assert ".env" in prompt and "config.txt" in prompt
@@ -252,6 +244,51 @@ def test_review_prompt_requires_actionable_findings_without_a_quota():
     assert "do not invent" in lowered or "do not fill" in lowered
 
 
+def test_review_omits_configured_denied_file_contents_including_renames(tmp_path):
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    original = "".join(f"withheld-source-evidence-{index}\n" for index in range(30))
+    (tmp_path / "private.txt").write_text(original, encoding="utf-8")
+    _git(tmp_path, "add", "private.txt")
+    _git(tmp_path, "commit", "-m", "initial")
+    _git(tmp_path, "mv", "private.txt", "public.txt")
+    (tmp_path / "public.txt").write_text(
+        original.replace("evidence-0", "evidence-edited", 1), encoding="utf-8"
+    )
+    _git(tmp_path, "add", "public.txt")
+    directory = tmp_path / ".coding-agent"
+    directory.mkdir()
+    (directory / "settings.toml").write_text(
+        '[[permissions]]\ntool="read_file"\npath="private.txt"\naction="deny"\n',
+        encoding="utf-8",
+    )
+    scope = collect_review_scope(Workspace(tmp_path), staged=True, base=None)
+    assert "withheld-source-evidence" not in scope
+    assert "public.txt" in scope and "private.txt" in scope
+
+
+def test_review_filtered_file_names_are_literal_git_pathspecs(tmp_path):
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    for name in ("public[1].txt", "public1.txt"):
+        (tmp_path / name).write_text("original\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "initial")
+    (tmp_path / "public[1].txt").write_text("permitted evidence\n", encoding="utf-8")
+    (tmp_path / "public1.txt").write_text("restricted evidence\n", encoding="utf-8")
+    directory = tmp_path / ".coding-agent"
+    directory.mkdir()
+    (directory / "settings.toml").write_text(
+        '[[permissions]]\ntool="read_file"\npath="public1.txt"\naction="deny"\n',
+        encoding="utf-8",
+    )
+    scope = collect_review_scope(Workspace(tmp_path), staged=False, base=None)
+    assert "permitted evidence" in scope
+    assert "restricted evidence" not in scope
+
+
 @pytest.mark.asyncio
 async def test_review_cli_assembles_read_only_agent(monkeypatch, tmp_path):
     captured = {}
@@ -303,7 +340,9 @@ async def test_review_cli_assembles_read_only_agent(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arguments", [["review", "--staged"], ["review", "--base", "main"]])
+@pytest.mark.parametrize(
+    "arguments", [["review", "--staged"], ["review", "--base", "main"]]
+)
 async def test_scoped_review_does_not_expose_dirty_worktree_tools(
     monkeypatch, tmp_path, arguments
 ):
