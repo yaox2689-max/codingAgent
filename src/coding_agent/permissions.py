@@ -7,6 +7,8 @@ from pydantic import BaseModel
 from coding_agent.configuration import PermissionRule
 from coding_agent.tools import (
     EditFileInput,
+    FindSymbolsInput,
+    GetFileOutlineInput,
     ListFilesInput,
     ReadFileInput,
     RunCommandInput,
@@ -78,6 +80,8 @@ class PermissionPolicy:
                 ("read_file", ReadFileInput(path=path))
                 | ("list_files", ListFilesInput(path=path))
                 | ("search_text", SearchTextInput(path=path))
+                | ("get_file_outline", GetFileOutlineInput(path=path))
+                | ("find_symbols", FindSymbolsInput(path=path))
             ):
                 decision = "allow"
             case _:
@@ -88,8 +92,8 @@ class PermissionPolicy:
             resolved = workspace.resolve(path, for_write=tool_name == "edit_file")
             if tool_name == "run_command" and not resolved.is_dir():
                 return "deny", None
-            reads_file = tool_name == "read_file" or (
-                tool_name == "search_text" and resolved.is_file()
+            reads_file = tool_name in {"read_file", "get_file_outline"} or (
+                tool_name in {"search_text", "find_symbols"} and resolved.is_file()
             )
         except (OSError, ValueError):
             return "deny", None
@@ -97,9 +101,12 @@ class PermissionPolicy:
         relative = resolved.relative_to(workspace.root).as_posix()
         command = arguments.command if isinstance(arguments, RunCommandInput) else ""
         decision = self.decide(tool_name, relative, command, default=decision)
-        if tool_name == "search_text" and resolved.is_file():
+        if (
+            tool_name in {"search_text", "find_symbols", "get_file_outline"}
+            and resolved.is_file()
+        ):
             read_decision = self.decide("read_file", relative, default="allow")
-            if read_decision in {"deny", "ask"}:
+            if read_decision in {"deny", "ask"} and decision != "deny":
                 decision = read_decision
         if decision == "deny":
             return "deny", None
@@ -113,7 +120,11 @@ class PermissionPolicy:
             or is_sensitive_path(resolved.relative_to(workspace.root))
         ):
             explicit_ask = any(
-                rule.action == "ask" and rule.matches(tool_name, relative, command)
+                rule.action == "ask"
+                and (
+                    rule.matches(tool_name, relative, command)
+                    or (reads_file and rule.matches("read_file", relative, ""))
+                )
                 for rule in self.rules
             )
             return ("allow" if self.auto and not explicit_ask else "ask"), resolved

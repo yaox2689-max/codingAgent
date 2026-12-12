@@ -5,7 +5,50 @@ DeepSeek，也支持其他兼容模型，可以创建项目、理解和修改已
 单次开发任务和只读代码审查。支持本地会话恢复、上下文压缩、项目指令、权限规则、
 编辑检查点、Skills、Hooks、MCP stdio 工具和只读子代理。
 
-## 环境与安装
+工程实现包括 SHA-256 并发编辑保护、带验证状态的 Agent Loop、原子会话保存与中断恢复、
+共享调用预算、Token 用量记录，以及可复现的任务评测。Python 代码定位支持 AST 符号检索和文件大纲。
+
+[架构与设计取舍](docs/architecture.md) · [面试演示与复现步骤](docs/demo.md) · [验证记录](docs/validation.md)
+
+## 在项目目录中直接启动
+
+在 Coding Agent 源码目录执行一次安装：
+
+```powershell
+uv tool install --editable .
+uv tool update-shell
+# 让当前 PowerShell 也立即找到命令
+$env:Path = "$(uv tool dir --bin);$env:Path"
+coding-agent configure
+```
+
+`configure` 使用隐藏输入保存 API Key。已有本仓库 `.env` 时，可以在源码目录用下面一条命令导入，
+代替手动输入：
+
+```powershell
+uv run --env-file .env coding-agent configure --from-env --provider deepseek
+```
+
+之后进入你要处理的项目，直接启动：
+
+```powershell
+cd C:\projects\my-project
+coding-agent
+coding-agent "先了解项目结构和测试方式"
+coding-agent --resume
+```
+
+不带子命令默认进入多轮聊天；启动时显示当前工作区、模型和会话 ID。工具依赖安装在用户级独立环境中，
+Agent 读取的项目指令、权限规则以及会话保存位置属于当前目录。`run`、`chat`、`review` 等显式子命令继续可用。
+
+个人模型配置保存在 Windows 的 `%APPDATA%\coding-agent\config.json`，密钥为本机明文，文件不会写入项目。
+环境变量覆盖保存值，CLI 参数覆盖模型及提供方选择。切换提供方不会复用另一个提供方的密钥或模型；
+更换自定义接口地址也不会自动带上旧地址的保存密钥。不会自动加载目标项目的 `.env`。
+需要更换配置时再次运行 `coding-agent configure`，其他模型可通过 `--provider`、`--model`、`--base-url` 指定。
+
+全局工具及 PATH 的行为见 [uv 工具安装文档](https://docs.astral.sh/uv/guides/tools/#installing-tools)。
+
+## 源码开发环境
 
 - Windows 11
 - Python 3.12+
@@ -26,7 +69,7 @@ uv run --env-file .env coding-agent --help
 
 ## 选择模型
 
-`run`、`chat` 和 `review` 都支持 `--provider`、`--model` 和 `--base-url`。可在 `.env` 中设置
+`run`、`chat`、默认聊天和 `review` 都支持 `--provider`、`--model` 和 `--base-url`。可在 `.env` 中设置
 `CODING_AGENT_PROVIDER`、`CODING_AGENT_MODEL` 和 `CODING_AGENT_BASE_URL` 作为默认值，
 命令行参数优先。默认提供商为 `deepseek`，默认模型为 `deepseek-flash`。选用其他
 提供商时，请用 `--model` 或 `CODING_AGENT_MODEL` 显式指定对应服务的模型 ID。
@@ -63,11 +106,11 @@ uv run --env-file .env coding-agent review --provider openai-compatible --model 
 在同一终端会话中连续提问、补充要求或继续修改。每轮会把此前的消息和工具结果作为上下文发给所选模型。
 
 ```powershell
-uv run --env-file .env coding-agent chat
-uv run --env-file .env coding-agent chat "定位失败测试，先给出原因" --model deepseek-flash --max-steps 30
-uv run --env-file .env coding-agent chat --resume
-uv run --env-file .env coding-agent chat "继续修复" --resume SESSION_ID
-uv run coding-agent sessions
+coding-agent
+coding-agent "定位失败测试，先给出原因" --model deepseek-flash --max-steps 30
+coding-agent --resume
+coding-agent "继续修复" --resume SESSION_ID
+coding-agent sessions
 ```
 
 `chat` 可选传入第一条消息，支持模型选择参数、`--max-steps` 和 `--auto`。
@@ -76,6 +119,7 @@ uv run coding-agent sessions
 - `/help` 显示可用命令。
 - `/clear` 清空对话上下文。已写入工作区的文件修改会继续保留。
 - `/compact` 使用模型概括旧上下文，保留当前任务和最近完整的工具调用结果。
+- `/stats` 显示会话累计调用数、工具错误、Token 用量、耗时及压缩次数；清空上下文仍保留统计。
 - `/skills` 列出项目技能，`/skill NAME [参数]` 把技能作为当前任务执行。
 - `/checkpoints` 列出当前会话的编辑检查点，`/rewind ID` 确认后恢复所选轮次及之后的文件编辑。
 - `/exit` 或输入结束（Windows 中按 `Ctrl+Z` 后回车）退出，`Ctrl+C` 取消并退出。
@@ -120,7 +164,7 @@ uv run --env-file .env coding-agent run "实现需求并运行测试" --auto
 警告：本项目不是沙箱。命令以当前 Windows 用户权限运行，`--auto` 只应在你信任的
 工作区中使用。
 
-要让 Agent 处理另一个项目，先进入目标目录，再显式指定 Agent 项目和本地 env 文件：
+全局安装后，在目标项目目录运行 `coding-agent` 即可。源码调试时也可显式指定 Agent 项目和本地 env 文件：
 
 ```powershell
 $agentRoot = "C:\path\to\CodingAgent"
@@ -151,13 +195,19 @@ Review 复用同一个 Agent Loop，但不会向模型暴露 `edit_file`，执�
 非 Git 目录会进入 whole-workspace review；此时没有 diff，Agent 使用读取和搜索工具
 检查工作区。
 
-## 五个本地工具
+## 本地工具
 
 1. `list_files`：按深度和数量上限列出文件。
 2. `read_file`：按行读取 UTF-8 文本，并返回 SHA-256。
 3. `search_text`：优先使用 ripgrep 搜索文本，缺失时回退到 Python 实现。
 4. `edit_file`：使用最近读取的 SHA-256 做唯一精确替换或创建新文件，并原子落盘。
 5. `run_command`：在工作区目录中运行 shell 命令，流式显示输出，支持超时和进程树取消。
+6. `get_file_outline`：用 Python AST 返回类、函数、嵌套定义、签名、行号和首行文档，以及文件 SHA-256。
+7. `find_symbols`：按名称、路径和文档检索 Python 符号，优先返回名称精确匹配，并遵守逐文件读取权限。
+
+符号分析不执行项目源码。单文件最多分析 256 KiB，每次最多检查文件列表中的 1000 个文件，默认返回 20 条、
+最多 50 条搜索结果；输出会标明截断。解析结果按源码内容缓存，文件变化后自动重新解析。
+语法错误会在大纲中报告位置，跨文件搜索会跳过无法解析的文件并报告跳过数量。
 
 读取普通文件默认允许，读取敏感路径会询问。编辑默认逐次询问，选择 `a` 可批准
 `run` 当前任务或 `chat` 当前轮次内的后续编辑。shell 命令默认逐次询问。工作区外路径、
@@ -175,6 +225,54 @@ Review 复用同一个 Agent Loop，但不会向模型暴露 `edit_file`，执�
 命令成功，结果才标记为 verified。由于普通 shell 命令也可能修改工作区，执行命令后
 同样需要一次成功验证；否则最多提醒两次后以 unverified 结束。连续三次完全相同的
 工具调用会被阻止，整个任务默认最多 30 个模型步骤。
+
+## 运行指标与预算
+
+```powershell
+uv run --env-file .env coding-agent run "分析 Agent Loop 并指出验证状态变化" --max-model-calls 8 --max-output-tokens 2048
+uv run coding-agent trace
+uv run coding-agent trace SESSION_ID --limit 20
+```
+
+`--max-model-calls` 限制每个用户任务的逻辑模型调用数，自动压缩和子代理共享这一预算；
+新一轮用户任务重新计数。服务重试属于同一次逻辑调用。`--max-output-tokens` 传给提供方，
+限制单次响应的输出预算。达到调用上限后不会再发起新请求，已有消息、指标和待验证状态会保存。
+`run`、`chat`、`review` 均支持这两个参数。
+
+Token 统计只累计服务实际返回的 input、output 和 cached input 用量，并显示用量覆盖的调用比例。
+部分兼容接口不返回用量，取消或失败的请求也可能已经产生费用，因此这些统计不能当作账单。
+计时中父工具可能包含子代理调用时间，model time 与 tool time 不应直接相加作为总耗时。
+
+`trace` 从本地读取 JSON 事件，无需连接模型。日志记录事件类型、工具名、状态、时间和用量，
+不记录提示词、源码、工具参数或原始异常正文。单会话最多保留 2 MiB 近期事件，轮换或不完整尾行
+会在读取结果中标识。会话正文仍按前述明文规则保存。`review` 只输出本次指标，不创建持久会话。
+
+## 任务评测
+
+`evaluate` 是开发回归工具。日常使用从目标项目目录运行 `coding-agent` 进入交互会话。
+
+```powershell
+# 确定性的离线基线，无网络调用
+uv run coding-agent evaluate --report reports/baseline.json
+uv run coding-agent evaluate --case conflict
+
+# 显式调用真实模型，使用相同任务和独立判定，会产生模型费用
+uv run --env-file .env coding-agent evaluate --provider deepseek --case repair --max-model-calls 8 --max-output-tokens 1024 --report reports/deepseek-repair.json
+```
+
+每项任务运行在临时工作区，默认最多 12 步、8 次模型调用和 60 秒。可以用 `--case` 多次选择任务，
+并用 `--timeout-seconds` 调整超时。真实模型评测必须显式传入 `--provider`，其余模型参数与普通任务相同。
+
+| 场景 | 独立通过条件 |
+| --- | --- |
+| `create` | 创建 `double` 函数，Agent 成功验证，额外输入检查通过 |
+| `repair` | 修复已有函数，Agent 成功验证，额外输入检查通过 |
+| `conflict` | 拒绝过期哈希的编辑，重新读取并修复，同时保留注入的并发修改 |
+| `review` | 实际读取文件、保持源码不变，指出指定行的空输入除零及处理方法 |
+
+开发任务在 Agent 的成功验证之外，还会运行独立 Python 检查。审查任务采用位置、错误类型与修复建议的
+文本启发式判定。报告区分 `offline_baseline` 和 `provider`，记录每项结果、原因、用量和耗时，全部通过时
+退出码为 `0`。这些小型场景适合回归和演示，不能据此推断在大型仓库中的任务成功率。
 
 ## 项目指令与权限配置
 
@@ -254,7 +352,8 @@ timeout_seconds = 30
 单条协议消息上限 1 MiB。MCP 结果进入验证流程，服务在退出时清理。
 
 模型可调用 `delegate_task` 将调查交给独立上下文的子代理。子代理使用相同模型和项目权限，
-每次最多 8 步、180 秒，只有列文件、读取和搜索工具。摘要返回主代理，调用会产生额外模型用量。
+每次最多 8 步、180 秒，提供列文件、读取、搜索和 Python 符号工具。摘要返回主代理，
+调用会产生额外模型用量，计入父任务的统计和调用预算。
 
 MCP 当前提供 stdio 的 tools 能力，子代理当前提供只读调查。后台并行任务、远程 HTTP MCP、
 MCP 资源和提示模板以及完整 Claude Code 配置兼容性仍有待扩展。
@@ -267,6 +366,8 @@ MCP 资源和提示模板以及完整 Claude Code 配置兼容性仍有待扩展
 uv run pytest -q
 uv run ruff check .
 uv run ty check
+uv build
+uv run coding-agent evaluate
 ```
 
 真实 API 冒烟测试是显式 opt-in，会产生 API 费用：
@@ -279,6 +380,7 @@ uv run --env-file .env pytest -m live tests/test_e2e.py -q
 测试覆盖 Agent Loop、流式文本与工具参数聚合、路径边界、精确编辑、权限审批、命令
 取消、三种 review diff 范围、会话重启恢复、上下文压缩、检查点冲突与中断恢复、权限规则、
 技能、Hook、本地 MCP 服务和只读子代理。
+新增回归还覆盖共享调用预算、取消后的指标保存、流式 usage、符号权限和评测误报拦截。
 
 ## 参与和安全
 
@@ -292,6 +394,7 @@ uv run --env-file .env pytest -m live tests/test_e2e.py -q
 - 模型接口需要支持 Chat Completions 流式响应和函数调用。
 - 没有真正的 OS 沙箱；命令批准是信任边界。
 - 上下文依赖按需读取、工具输出上限和步骤上限。
+- 结构化符号导航目前支持 Python AST，尚未实现跨语言 LSP、引用与调用图。
 - Git 提交与 Git metadata 由用户管理，文件回滚通过检查点完成。
 
 会话和扩展能力对标 Claude Code 官方文档，具体兼容范围以上述实现为准。

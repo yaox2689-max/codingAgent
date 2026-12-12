@@ -21,7 +21,7 @@ def test_run_accepts_prompt_and_options():
             "Add a test",
             "--auto",
             "--model",
-            "deepseek-v4-pro",
+            "deepseek-v4-flash",
             "--max-steps",
             "5",
         ]
@@ -30,7 +30,7 @@ def test_run_accepts_prompt_and_options():
     assert args.command == "run"
     assert args.prompt == "Add a test"
     assert args.auto is True
-    assert args.model == "deepseek-v4-pro"
+    assert args.model == "deepseek-v4-flash"
     assert args.max_steps == 5
 
 
@@ -115,6 +115,7 @@ def _install_run_fakes(monkeypatch, assembly: _Assembly):
             self, model, io, tool_definitions, execute_tool, max_steps=30, **_kwargs
         ):
             assembly.max_steps = max_steps
+            self.model = model
 
         async def run(
             self, task, system_prompt, *, workspace_summary=None
@@ -277,7 +278,8 @@ def test_installed_console_script_displays_help():
     )
 
     assert result.returncode == 0
-    assert "{run,chat,sessions,review}" in result.stdout
+    for command in ("run", "chat", "sessions", "trace", "review", "evaluate"):
+        assert command in result.stdout
 
 
 @pytest.mark.parametrize("command", ["run", "chat", "review"])

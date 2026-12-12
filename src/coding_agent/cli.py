@@ -1,14 +1,17 @@
 import argparse
 import asyncio
 import json
+import math
+import os
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from datetime import datetime
+from getpass import getpass
 from pathlib import Path
-from typing import NoReturn, TextIO
+from typing import NoReturn, TextIO, TypedDict
 
 from rich.console import Console
 
@@ -29,6 +32,7 @@ from coding_agent.compaction import (
 from coding_agent.configuration import ProjectContext, Settings, load_settings
 from coding_agent.context import initial_messages, truncate_utf8_for_model
 from coding_agent.deepseek import DeepSeekClient
+from coding_agent.evaluation import CASE_IDS, evaluate
 from coding_agent.extensions import ExtensionTools
 from coding_agent.openai_compatible import ModelProviderError, OpenAICompatibleClient
 from coding_agent.permissions import (
@@ -38,17 +42,24 @@ from coding_agent.permissions import (
 )
 from coding_agent.prompts import development_prompt, review_prompt
 from coding_agent.providers import (
+    PROVIDER_KEY_VARIABLES,
     PROVIDER_NAMES,
     ModelConfig,
     ModelConfigError,
     resolve_model_config,
 )
-from coding_agent.sessions import SessionError, SessionStore
+from coding_agent.sessions import SessionError, SessionStore, atomic_write
+from coding_agent.telemetry import ModelBudgetExceeded, RunMetrics
 from coding_agent.tools import LocalTools, ReadFileInput, tool_definitions
+from coding_agent.user_config import config_path, load_profile, save_profile
 from coding_agent.workspace import Workspace
 
 _REVIEW_SCOPE_LIMIT = 128 * 1024
 _REVIEW_DIFF_LIMIT = 112 * 1024
+
+
+class _ClientOptions(TypedDict, total=False):
+    max_output_tokens: int
 
 
 class TerminalIO:
@@ -97,7 +108,10 @@ class TerminalIO:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="coding-agent")
+    parser = argparse.ArgumentParser(
+        prog="coding-agent",
+        description="Start an interactive coding session in the current project directory. Default: chat.",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="Run a coding task")
@@ -124,6 +138,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Resume a local session, or the most recent one",
     )
     commands.add_parser("sessions", help="List saved sessions in the current workspace")
+    trace = commands.add_parser("trace", help="Inspect safe local session events")
+    trace.add_argument("session_id", nargs="?", help="Session ID (default latest)")
+    trace.add_argument("--limit", type=int, default=50, help="Recent events, 1 to 1000")
 
     review = commands.add_parser("review", help="Review changes in the Git repository")
     scope = review.add_mutually_exclusive_group()
@@ -132,7 +149,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--base", metavar="REF", help="Review commits from the merge base"
     )
 
-    for command in (run, chat, review):
+    evaluation = commands.add_parser(
+        "evaluate", help="Run isolated task fixtures (offline by default)"
+    )
+    evaluation.add_argument("--case", choices=CASE_IDS, action="append", dest="cases")
+    evaluation.add_argument(
+        "--report", type=Path, help="Write a JSON evaluation report"
+    )
+    evaluation.add_argument("--max-steps", type=int, default=12)
+    evaluation.add_argument("--timeout-seconds", type=float, default=60)
+
+    configure = commands.add_parser(
+        "configure", help="Save personal model configuration once"
+    )
+    configure.add_argument(
+        "--from-env",
+        action="store_true",
+        help="Import credentials from the current environment without prompting",
+    )
+
+    for command in (run, chat, review, evaluation, configure):
         command.add_argument(
             "--provider",
             choices=PROVIDER_NAMES,
@@ -142,12 +178,47 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--base-url", help="API base URL for openai-compatible or ollama"
         )
+        if command is configure:
+            continue
+        command.add_argument(
+            "--max-model-calls",
+            type=int,
+            default=8 if command is evaluation else None,
+            help="Model calls per task, including compaction and delegation",
+        )
+        command.add_argument(
+            "--max-output-tokens", type=int, help="Provider output token cap per call"
+        )
 
     return parser
 
 
 async def async_main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if not arguments or arguments[0] not in {
+        "run",
+        "chat",
+        "sessions",
+        "trace",
+        "review",
+        "evaluate",
+        "configure",
+        "-h",
+        "--help",
+    }:
+        arguments.insert(0, "chat")
+    args = build_parser().parse_args(arguments)
+    if args.command == "configure":
+        return _configure_command(args)
+    if args.command == "trace":
+        try:
+            store = SessionStore(Workspace(Path.cwd()))
+            identifier = args.session_id or store.latest()
+            print(json.dumps(store.read_events(identifier, limit=args.limit), indent=2))
+            return 0
+        except (OSError, ValueError, SessionError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     if args.command == "sessions":
         try:
             for row in SessionStore(Workspace(Path.cwd())).list_sessions():
@@ -157,10 +228,18 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError, OverflowError, SessionError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
+    if any(
+        value is not None and value < 1
+        for value in (args.max_model_calls, args.max_output_tokens)
+    ):
+        print("Model call and output token limits must be positive.", file=sys.stderr)
+        return 2
+    if args.command == "evaluate":
+        return await _evaluate_command(args)
     config = None
     if not getattr(args, "resume", None):
         try:
-            config = resolve_model_config(args.provider, args.model, args.base_url)
+            config = _resolve_with_profile(args.provider, args.model, args.base_url)
         except ModelConfigError as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -178,23 +257,146 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
     return await _run_command(args, config)
 
 
-def _model_client(config: ModelConfig) -> ChatModel:
+def _resolve_with_profile(
+    provider: str | None, model: str | None, base_url: str | None
+) -> ModelConfig:
+    return resolve_model_config(provider, model, base_url, defaults=load_profile())
+
+
+def _configure_command(args: argparse.Namespace) -> int:
+    try:
+        if args.from_env:
+            config = resolve_model_config(args.provider, args.model, args.base_url)
+        else:
+            if not sys.stdin.isatty():
+                raise ModelConfigError(
+                    "Use an interactive terminal, or configure --from-env to import environment values."
+                )
+            try:
+                saved = load_profile()
+            except ModelConfigError:
+                saved = None
+            selected = (
+                (
+                    args.provider
+                    or os.environ.get("CODING_AGENT_PROVIDER")
+                    or (saved.provider if saved else "deepseek")
+                )
+                .strip()
+                .casefold()
+            )
+            if selected not in PROVIDER_KEY_VARIABLES:
+                raise ModelConfigError(
+                    "Choose a supported model provider with --provider."
+                )
+            environment = dict(os.environ)
+            key = getpass(
+                "API key (hidden; leave blank to keep current value): "
+            ).strip()
+            if key:
+                environment[PROVIDER_KEY_VARIABLES[selected]] = key
+            config = resolve_model_config(
+                args.provider,
+                args.model,
+                args.base_url,
+                defaults=saved,
+                environ=environment,
+            )
+        save_profile(config)
+        print(
+            f"Saved personal configuration: {config_path()}\nModel: {config.provider}/{config.model}\nRun coding-agent in a project folder to start."
+        )
+        return 0
+    except (ModelConfigError, EOFError) as exc:
+        print(str(exc) or "Configuration input ended.", file=sys.stderr)
+        return 2
+
+
+def _model_client(
+    config: ModelConfig, *, max_output_tokens: int | None = None
+) -> ChatModel:
+    options: _ClientOptions = {}
+    if max_output_tokens is not None:
+        options["max_output_tokens"] = max_output_tokens
     if config.provider == "deepseek":
-        return DeepSeekClient(api_key=config.api_key, model=config.model)
+        return DeepSeekClient(api_key=config.api_key, model=config.model, **options)
     return OpenAICompatibleClient(
-        api_key=config.api_key, model=config.model, base_url=config.base_url
+        api_key=config.api_key, model=config.model, base_url=config.base_url, **options
+    )
+
+
+async def _evaluate_command(args: argparse.Namespace) -> int:
+    if (
+        args.max_steps < 1
+        or not math.isfinite(args.timeout_seconds)
+        or args.timeout_seconds <= 0
+    ):
+        print("Step limit and timeout must be positive and finite.", file=sys.stderr)
+        return 2
+    try:
+        config = None
+        model = None
+        # A provider must be selected explicitly so the default demo works without credentials.
+        if args.provider is not None:
+            config = _resolve_with_profile(args.provider, args.model, args.base_url)
+            model = _model_client(
+                config, max_output_tokens=args.max_output_tokens or 1024
+            )
+        elif args.model or args.base_url or args.max_output_tokens:
+            raise ModelConfigError("Select --provider to evaluate a real model.")
+        report = await evaluate(
+            model_factory=(lambda: model) if model is not None else None,
+            case_ids=args.cases,
+            max_steps=args.max_steps,
+            max_model_calls=args.max_model_calls,
+            timeout_seconds=args.timeout_seconds,
+        )
+        if config is not None:
+            report["connection"] = {
+                "provider": config.provider,
+                "model": config.model,
+                "base_url": config.base_url,
+            }
+        if args.report is not None:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(args.report.resolve(), json.dumps(report, indent=2).encode())
+        print(f"Evaluation mode: {report['mode']}")
+        for case in report["cases"]:
+            print(f"{case['id']}: {case['reason']} ({case['duration_seconds']:.2f}s)")
+        summary = report["summary"]
+        print(f"Passed: {summary['passed']}/{summary['total']}")
+        return 0 if summary["passed"] == summary["total"] else 1
+    except ModelConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, ValueError, SessionError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+def _show_metrics(io: TerminalIO, metrics: RunMetrics) -> None:
+    io.finish_output()
+    io.console.print(
+        f"Model calls: {metrics.model_calls} (failed={metrics.failed_model_calls}); "
+        f"tools: {metrics.tool_calls} (errors={metrics.tool_errors}); "
+        f"compactions: {metrics.compactions}\n"
+        f"Reported tokens: input={metrics.input_tokens}, output={metrics.output_tokens}, "
+        f"cached={metrics.cached_input_tokens} "
+        f"(usage reported for {metrics.usage_reported_calls}/{metrics.model_calls} calls); "
+        f"model time={metrics.model_seconds:.2f}s, tool time={metrics.tool_seconds:.2f}s",
+        markup=False,
     )
 
 
 def _resumed_model_config(args: argparse.Namespace, saved: dict) -> ModelConfig:
     provider = args.provider or saved["provider"]
     if provider != saved["provider"]:
-        return resolve_model_config(provider, args.model, args.base_url)
+        return _resolve_with_profile(provider, args.model, args.base_url)
     model = args.model if args.model is not None else saved["model"]
     base_url = args.base_url
     if base_url is None and provider in {"openai-compatible", "ollama"}:
         base_url = saved["base_url"]
-    return resolve_model_config(provider, model, base_url)
+    return _resolve_with_profile(provider, model, base_url)
 
 
 def _normalize_provider_history(state: AgentState) -> None:
@@ -566,6 +768,12 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                     initial_messages(system_prompt, workspace.summary())
                 )
             io = TerminalIO(policy)
+            io.console.print(
+                f"Workspace: {workspace.root}", markup=False, soft_wrap=True
+            )
+            io.console.print(
+                f"Model: {config.provider}/{config.model}", markup=False, soft_wrap=True
+            )
             io.console.print(f"Session: {identifier}", markup=False)
             if args.auto:
                 io.console.print(
@@ -574,7 +782,7 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                     style="bold yellow",
                     markup=False,
                 )
-            model = _model_client(config)
+            model = _model_client(config, max_output_tokens=args.max_output_tokens)
             checkpoints = CheckpointManager(store, identifier, workspace)
             recovered = checkpoints.recover()
             if recovered:
@@ -598,6 +806,8 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
             extensions = ExtensionTools(local_tools, settings, context, model)
 
             def save(current: AgentState) -> None:
+                nonlocal state
+                state = current
                 store.save(
                     identifier,
                     current,
@@ -618,9 +828,12 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                     extensions.definitions,
                     extensions.execute,
                     max_steps=args.max_steps,
+                    max_model_calls=args.max_model_calls,
                     on_state=save,
+                    on_event=lambda event: store.append_event(identifier, event),
                     context_budget_chars=settings.context_budget_chars,
                 )
+                extensions.model = agent.model
                 agent.workspace_dirty_on_start = state.workspace_dirty
                 if args.command == "chat":
                     return await _chat(
@@ -638,6 +851,7 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                 result = await agent.run(
                     task, system_prompt, workspace_summary=workspace.summary()
                 )
+                _show_metrics(io, state.metrics)
                 return _exit_code(result, sys.stderr)
             finally:
                 await extensions.close()
@@ -646,6 +860,7 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
         return 2
     except (
         ModelProviderError,
+        ModelBudgetExceeded,
         SessionError,
         CheckpointError,
         ContextLimitError,
@@ -706,6 +921,7 @@ async def _chat(
                     "/help  Show commands\n"
                     "/clear Clear conversation history\n"
                     "/compact Summarize earlier context\n"
+                    "/stats Show session usage and timing\n"
                     "/skills List project skills\n"
                     "/skill NAME [arguments] Run a project workflow\n"
                     "/checkpoints List saved file checkpoints\n"
@@ -719,6 +935,7 @@ async def _chat(
                     list(initial_messages(system_prompt, workspace.summary())),
                     workspace_dirty=state.workspace_dirty,
                     changed_files=state.changed_files.copy(),
+                    metrics=state.metrics,
                 )
                 io.console.print("Conversation cleared.", markup=False)
                 if state.workspace_dirty:
@@ -726,13 +943,25 @@ async def _chat(
                 save(state)
             case "/compact":
                 try:
+                    agent.model.begin_turn(
+                        state.metrics, max_model_calls=agent.max_model_calls
+                    )
                     await compact_context(
                         state, agent.model, budget_chars=settings.context_budget_chars
                     )
-                    save(state)
+                    state.metrics.compactions += 1
+                    agent.model.emit("compaction_completed")
                     io.console.print("Earlier context summarized.", markup=False)
-                except (ModelProviderError, ContextLimitError) as exc:
+                except (
+                    ModelProviderError,
+                    ModelBudgetExceeded,
+                    ContextLimitError,
+                ) as exc:
                     print(str(exc), file=sys.stderr)
+                finally:
+                    save(state)
+            case "/stats":
+                _show_metrics(io, state.metrics)
             case "/skills":
                 io.console.print(
                     context.skill_catalog() or "No project skills found.", markup=False
@@ -825,7 +1054,12 @@ async def _chat(
                         continue
                     checkpoints.begin_turn(prompt)
                     result = await agent.run_turn(prompt, state)
-                except (ModelProviderError, ContextLimitError, ValueError) as exc:
+                except (
+                    ModelProviderError,
+                    ModelBudgetExceeded,
+                    ContextLimitError,
+                    ValueError,
+                ) as exc:
                     io.finish_output()
                     print(str(exc), file=sys.stderr)
                 else:
@@ -834,6 +1068,7 @@ async def _chat(
                 finally:
                     repair_interrupted_tools(state)
                     save(state)
+                    _show_metrics(io, state.metrics)
                     io.policy.reset_edit_approval()
 
         task = None
@@ -860,7 +1095,7 @@ async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
 
     policy = PermissionPolicy(rules=settings.permissions)
     io = TerminalIO(policy)
-    model = _model_client(config)
+    model = _model_client(config, max_output_tokens=args.max_output_tokens)
     context = ProjectContext(workspace, policy)
     local_tools = LocalTools(
         workspace, policy, io, allow_edit=False, project_context=context
@@ -881,12 +1116,20 @@ async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
             "\n\nWorkspace tools are disabled for this staged/base review. Treat the "
             "supplied Git diff as the authoritative version."
         )
+    metrics = RunMetrics()
+
+    def record(current: AgentState) -> None:
+        nonlocal metrics
+        metrics = current.metrics
+
     agent = CodingAgent(
         model,
         io,
         [] if scoped else tool_definitions(include_edit=False),
         execute_review_tool,
         max_steps=30,
+        max_model_calls=args.max_model_calls,
+        on_state=record,
     )
     agent.context_budget_chars = settings.context_budget_chars
     try:
@@ -902,7 +1145,12 @@ async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
                 else workspace.summary()
             ),
         )
-    except (ModelProviderError, ContextLimitError, ValueError) as exc:
+    except (
+        ModelProviderError,
+        ModelBudgetExceeded,
+        ContextLimitError,
+        ValueError,
+    ) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except asyncio.CancelledError:
@@ -910,6 +1158,7 @@ async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
         return 130
     finally:
         io.finish_output()
+        _show_metrics(io, metrics)
     return _exit_code(result, sys.stderr)
 
 

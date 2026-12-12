@@ -139,6 +139,7 @@ async def test_complete_maps_request_and_preserves_tool_call(sdk_call, content):
         messages=messages,
         tools=tools,
         stream=True,
+        stream_options={"include_usage": True},
         extra_body={"thinking": {"type": "disabled"}},
     )
     assert emitted == ([content] if content else [])
@@ -316,9 +317,7 @@ async def test_sse_api_error_is_sanitized_after_partial_text(sdk_call):
         emitted.append(text)
 
     with pytest.raises(RuntimeError, match="stream error") as exc_info:
-        await DeepSeekClient(API_KEY, sdk_client=sdk).complete(
-            [], [], on_text=on_text
-        )
+        await DeepSeekClient(API_KEY, sdk_client=sdk).complete([], [], on_text=on_text)
 
     assert emitted == ["partial"]
     assert API_KEY not in str(exc_info.value)
@@ -392,3 +391,87 @@ async def test_complete_reports_other_status_errors_without_retrying(sdk_call, s
     assert create.await_count == 1
     assert API_KEY not in str(exc_info.value)
     assert exc_info.value.__context__ is None
+
+
+@pytest.mark.parametrize("failure", ["api", "connection", "cancel"])
+async def test_usage_survives_failure_after_usage_chunk(sdk_call, failure):
+    from coding_agent.telemetry import ModelTelemetry
+
+    class FailureAfterUsage(FakeStream):
+        async def __anext__(self):
+            try:
+                return await super().__anext__()
+            except StopAsyncIteration:
+                pass
+            if failure == "cancel":
+                raise asyncio.CancelledError(API_KEY)
+            if failure == "connection":
+                raise APIConnectionError(message=API_KEY, request=REQUEST)
+            raise APIError(API_KEY, request=REQUEST, body=None)
+
+    usage = ChatCompletionChunk.model_validate(
+        {
+            "id": "usage",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "deepseek-flash",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 32,
+                "total_tokens": 42,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            },
+        }
+    )
+    sdk, create = sdk_call
+    stream = FailureAfterUsage([usage])
+    create.return_value = stream
+    events = []
+    model = ModelTelemetry(DeepSeekClient(API_KEY, sdk_client=sdk), events.append)
+    with pytest.raises(
+        asyncio.CancelledError if failure == "cancel" else RuntimeError
+    ) as error:
+        await model.complete([], [])
+    assert create.await_count == 1
+    assert stream.closed
+    assert model.metrics.input_tokens == 10
+    assert model.metrics.output_tokens == 32
+    assert model.metrics.cached_input_tokens == 4
+    assert model.metrics.usage_reported_calls == model.metrics.failed_model_calls == 1
+    assert events[-1]["usage"]["output_tokens"] == 32
+    assert API_KEY not in str(error.value)
+    assert error.value.__context__ is None
+
+
+async def test_usage_preserving_cancellation_still_converts_to_timeout(sdk_call):
+    from coding_agent.telemetry import ModelTelemetry
+
+    class UsageThenWait(FakeStream):
+        async def __anext__(self):
+            try:
+                return await super().__anext__()
+            except StopAsyncIteration:
+                await asyncio.Event().wait()
+                raise
+
+    usage = ChatCompletionChunk.model_validate(
+        {
+            "id": "usage",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "deepseek-flash",
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 32, "total_tokens": 42},
+        }
+    )
+    sdk, create = sdk_call
+    stream = UsageThenWait([usage])
+    create.return_value = stream
+    model = ModelTelemetry(DeepSeekClient(API_KEY, sdk_client=sdk))
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.02):
+            await model.complete([], [])
+    assert stream.closed
+    assert model.metrics.usage_reported_calls == model.metrics.failed_model_calls == 1
+    assert model.metrics.input_tokens == 10

@@ -1,4 +1,5 @@
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -15,6 +16,9 @@ _PROVIDER_DEFAULTS = {
     "openai-compatible": ("", "CODING_AGENT_API_KEY"),
 }
 PROVIDER_NAMES = tuple(_PROVIDER_DEFAULTS)
+PROVIDER_KEY_VARIABLES = {
+    name: values[1] for name, values in _PROVIDER_DEFAULTS.items()
+}
 _CUSTOM_ENDPOINTS = {"openai-compatible", "ollama"}
 
 
@@ -31,10 +35,20 @@ class ModelConfig:
 
 
 def resolve_model_config(
-    provider: str | None, model: str | None, base_url: str | None
+    provider: str | None,
+    model: str | None,
+    base_url: str | None,
+    *,
+    defaults: ModelConfig | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> ModelConfig:
+    environment = os.environ if environ is None else environ
     selected = (
-        (provider or os.environ.get("CODING_AGENT_PROVIDER") or "deepseek")
+        (
+            provider
+            or environment.get("CODING_AGENT_PROVIDER")
+            or (defaults.provider if defaults else "deepseek")
+        )
         .strip()
         .casefold()
     )
@@ -43,11 +57,14 @@ def resolve_model_config(
             "Choose a supported model provider: " + ", ".join(PROVIDER_NAMES) + "."
         )
 
-    default_model = "deepseek-flash" if selected == "deepseek" else ""
+    saved = defaults if defaults and defaults.provider == selected else None
+    default_model = (
+        saved.model if saved else "deepseek-flash" if selected == "deepseek" else ""
+    )
     model_id = (
         model
         if model is not None
-        else os.environ.get("CODING_AGENT_MODEL") or default_model
+        else environment.get("CODING_AGENT_MODEL") or default_model
     ).strip()
     if not model_id:
         raise ModelConfigError("Set the model ID with --model or CODING_AGENT_MODEL.")
@@ -57,7 +74,8 @@ def resolve_model_config(
         endpoint = (
             base_url
             if base_url is not None
-            else os.environ.get("CODING_AGENT_BASE_URL") or endpoint
+            else environment.get("CODING_AGENT_BASE_URL")
+            or (saved.base_url if saved else endpoint)
         ).strip()
         if not endpoint:
             raise ModelConfigError(
@@ -69,9 +87,17 @@ def resolve_model_config(
             "--base-url is available for the openai-compatible and ollama providers."
         )
 
-    api_key = os.environ.get(key_variable, "").strip()
+    saved_key = ""
+    if saved and (
+        selected not in _CUSTOM_ENDPOINTS
+        or endpoint.rstrip("/") == saved.base_url.rstrip("/")
+    ):
+        saved_key = saved.api_key
+    api_key = (environment.get(key_variable) or saved_key).strip()
     if not api_key and selected not in _CUSTOM_ENDPOINTS:
-        raise ModelConfigError(f"{key_variable} is required.")
+        raise ModelConfigError(
+            f"{key_variable} is required. Run coding-agent configure or set {key_variable}."
+        )
     # The SDK requires a nonempty value even for compatible servers without authentication.
     return ModelConfig(selected, model_id, endpoint, api_key or "coding-agent-local")
 

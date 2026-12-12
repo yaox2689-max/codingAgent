@@ -89,13 +89,14 @@ def test_readme_does_not_embed_the_maintainers_workspace_path():
 
 def test_readme_setup_preserves_an_existing_env_file(tmp_path: Path):
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    setup_block = re.search(r"(?s)```powershell\n(.*?)\n```", readme)
-    assert setup_block
-    copy_command = next(
+    setup_blocks = re.findall(r"(?s)```powershell\n(.*?)\n```", readme)
+    copy_commands = [
         line.strip()
-        for line in setup_block.group(1).splitlines()
+        for block in setup_blocks
+        for line in block.splitlines()
         if "Copy-Item .env.example .env" in line
-    )
+    ]
+    assert copy_commands, "README must include environment initialization instructions"
     (tmp_path / ".env.example").write_text(
         "DEEPSEEK_API_KEY=\n",
         encoding="utf-8",
@@ -103,13 +104,13 @@ def test_readme_setup_preserves_an_existing_env_file(tmp_path: Path):
     existing = "EXISTING_SETTING=keep-this-value\n"
     (tmp_path / ".env").write_text(existing, encoding="utf-8")
 
-    subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", copy_command],
-        cwd=tmp_path,
-        check=True,
-    )
-
-    assert (tmp_path / ".env").read_text(encoding="utf-8") == existing
+    for copy_command in copy_commands:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", copy_command],
+            cwd=tmp_path,
+            check=True,
+        )
+        assert (tmp_path / ".env").read_text(encoding="utf-8") == existing
 
 
 def test_public_repository_files_exist_and_are_linked():

@@ -21,5 +21,13 @@ class DeepSeekClient(OpenAICompatibleClient):
         model: str = "deepseek-flash",
         base_url: str = "https://api.deepseek.com",
         sdk_client: AsyncOpenAI | None = None,
+        *,
+        max_output_tokens: int | None = None,
     ) -> None:
-        super().__init__(api_key, model, base_url, sdk_client=sdk_client)
+        super().__init__(
+            api_key,
+            model,
+            base_url,
+            sdk_client=sdk_client,
+            max_output_tokens=max_output_tokens,
+        )

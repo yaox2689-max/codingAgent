@@ -1,5 +1,6 @@
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from time import perf_counter
 from typing import Any, Literal, Protocol
 
 from coding_agent.compaction import (
@@ -8,6 +9,12 @@ from coding_agent.compaction import (
     repair_interrupted_tools,
 )
 from coding_agent.context import initial_messages
+from coding_agent.telemetry import (
+    ModelBudgetExceeded,
+    ModelTelemetry,
+    RunMetrics,
+    TokenUsage,
+)
 
 _VERIFICATION_REMINDER = (
     "You changed files but have not successfully verified the latest changes. "
@@ -40,6 +47,7 @@ class AssistantTurn:
     message: dict[str, Any]
     text: str
     tool_calls: tuple[ToolCall, ...]
+    usage: TokenUsage | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +84,8 @@ class AgentState:
     verification_reminders: int = 0
     workspace_dirty: bool = False
 
+    metrics: RunMetrics = field(default_factory=RunMetrics)
+
     def is_repeated_call(self, call: ToolCall) -> bool:
         call_key = (call.name, call.arguments_json)
         if call_key == self.last_call:
@@ -96,9 +106,17 @@ class CodingAgent:
         max_steps: int = 30,
         *,
         on_state: Callable[[AgentState], None] | None = None,
+        max_model_calls: int | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
         context_budget_chars: int = 180_000,
     ) -> None:
-        self.model = model
+        self._owns_model = not isinstance(model, ModelTelemetry)
+        self.model = (
+            model
+            if isinstance(model, ModelTelemetry)
+            else ModelTelemetry(model, on_event)
+        )
+        self.max_model_calls = max_model_calls
         self.io = io
         self.tool_definitions = tool_definitions
         self.execute_tool = execute_tool
@@ -119,9 +137,19 @@ class CodingAgent:
         return await self.run_turn(task, state)
 
     async def run_turn(self, task: str, state: AgentState) -> AgentResult:
+        if self._owns_model:
+            self.model.begin_turn(state.metrics, max_model_calls=self.max_model_calls)
+        else:
+            state.metrics = self.model.metrics
+        self.model.emit("turn_started")
         repair_interrupted_tools(state)
         try:
-            return await self._run_turn(task, state)
+            result = await self._run_turn(task, state)
+            self.model.emit("turn_completed", status=result.status)
+            return result
+        except BaseException as exc:
+            self.model.emit("turn_failed", error_type=type(exc).__name__)
+            raise
         finally:
             repair_interrupted_tools(state)
             self._save(state)
@@ -147,6 +175,8 @@ class CodingAgent:
                     budget_chars=self.context_budget_chars
                     - context_size(self.tool_definitions),
                 )
+                state.metrics.compactions += 1
+                self.model.emit("compaction_completed")
                 self._save(state)
             streamed = False
 
@@ -199,12 +229,37 @@ class CodingAgent:
                         "Repeated tool call with identical arguments.", is_error=True
                     )
                 else:
+                    start = perf_counter()
+                    state.metrics.tool_calls += 1
+                    name = next(
+                        (
+                            call.name
+                            for definition in self.tool_definitions
+                            if definition.get("function", {}).get("name") == call.name
+                        ),
+                        "unknown",
+                    )
+                    self.model.emit("tool_started", tool=name)
+                    failed = True
                     try:
                         result = await self.execute_tool(call)
+                        failed = result.is_error
+                    except ModelBudgetExceeded:
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         # Any executor failure needs a tool message so the model can recover.
                         result = ToolResult(
                             f"Tool error ({type(exc).__name__}): {exc}", is_error=True
+                        )
+                    finally:
+                        duration = perf_counter() - start
+                        state.metrics.tool_seconds += duration
+                        state.metrics.tool_errors += int(failed)
+                        self.model.emit(
+                            "tool_completed",
+                            tool=name,
+                            is_error=failed,
+                            duration_seconds=duration,
                         )
                 state.messages.append(
                     {"role": "tool", "tool_call_id": call.id, "content": result.content}

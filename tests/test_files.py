@@ -127,6 +127,8 @@ def test_tool_schemas_and_review_mode():
         t["function"]["name"]: t["function"]["parameters"] for t in tool_definitions()
     }
     assert set(tools) == {
+        "get_file_outline",
+        "find_symbols",
         "list_files",
         "read_file",
         "search_text",

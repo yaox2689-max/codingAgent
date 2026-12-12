@@ -306,7 +306,9 @@ async def test_review_cli_assembles_read_only_agent(monkeypatch, tmp_path):
             raise AssertionError("No tool call expected")
 
     class FakeAgent:
-        def __init__(self, model, io, definitions, execute_tool, max_steps=30):
+        def __init__(
+            self, model, io, definitions, execute_tool, max_steps=30, **kwargs
+        ):
             captured["definitions"] = definitions
             captured["max_steps"] = max_steps
 
@@ -360,7 +362,9 @@ async def test_scoped_review_does_not_expose_dirty_worktree_tools(
             raise AssertionError("Scoped review must not execute worktree tools")
 
     class FakeAgent:
-        def __init__(self, model, io, definitions, execute_tool, max_steps=30):
+        def __init__(
+            self, model, io, definitions, execute_tool, max_steps=30, **kwargs
+        ):
             captured["definitions"] = definitions
 
         async def run(

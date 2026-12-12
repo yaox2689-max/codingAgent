@@ -44,6 +44,16 @@ class SearchTextInput(_ToolInput):
     max_results: int = Field(default=100, ge=1, le=100)
 
 
+class GetFileOutlineInput(_ToolInput):
+    path: str
+
+
+class FindSymbolsInput(_ToolInput):
+    query: str = Field(min_length=1, max_length=256)
+    path: str = "."
+    max_results: int = Field(default=20, ge=1, le=50)
+
+
 class EditFileInput(_ToolInput):
     path: str
     old_text: str
@@ -67,6 +77,16 @@ def tool_definitions(include_edit: bool = True) -> list[dict[str, Any]]:
         ("list_files", "List files under a workspace directory.", ListFilesInput),
         ("read_file", "Read numbered text lines and the file SHA-256.", ReadFileInput),
         ("search_text", "Search workspace text for a pattern.", SearchTextInput),
+        (
+            "get_file_outline",
+            "Read Python class/function signatures, qualified names, docstrings and source lines using AST.",
+            GetFileOutlineInput,
+        ),
+        (
+            "find_symbols",
+            "Find Python definitions by name or documentation and rank exact matches first.",
+            FindSymbolsInput,
+        ),
         (
             "edit_file",
             (
@@ -122,6 +142,7 @@ class LocalTools:
         from coding_agent.tools.command import run_command
         from coding_agent.tools.files import edit_file, list_files, read_file
         from coding_agent.tools.search import search_text
+        from coding_agent.tools.symbols import find_symbols, get_file_outline
 
         match call.name:
             case "list_files":
@@ -130,6 +151,10 @@ class LocalTools:
                 schema = ReadFileInput
             case "search_text":
                 schema = SearchTextInput
+            case "get_file_outline":
+                schema = GetFileOutlineInput
+            case "find_symbols":
+                schema = FindSymbolsInput
             case "edit_file":
                 schema = EditFileInput
             case "run_command":
@@ -169,9 +194,9 @@ class LocalTools:
             match arguments:
                 case ListFilesInput():
                     description = f"List workspace directory {relative}?"
-                case ReadFileInput():
+                case ReadFileInput() | GetFileOutlineInput():
                     description = f"Read potentially sensitive file {relative}?"
-                case SearchTextInput():
+                case SearchTextInput() | FindSymbolsInput():
                     description = f"Search potentially sensitive file {relative}?"
                 case EditFileInput(path=path):
                     description = f"Edit {path}?"
@@ -182,7 +207,16 @@ class LocalTools:
             if not await self.io.approve(ApprovalRequest(call.name, description)):
                 return ToolResult(f"Approval declined for {call.name}.", is_error=True)
 
-        if isinstance(arguments, (ReadFileInput, SearchTextInput, EditFileInput)):
+        if isinstance(
+            arguments,
+            (
+                ReadFileInput,
+                SearchTextInput,
+                EditFileInput,
+                GetFileOutlineInput,
+                FindSymbolsInput,
+            ),
+        ):
             if decision == "ask":
                 try:
                     if (
@@ -200,6 +234,43 @@ class LocalTools:
             arguments.path = relative
 
         match arguments:
+            case GetFileOutlineInput():
+                result = await asyncio.to_thread(
+                    get_file_outline, self.workspace, arguments
+                )
+                return (
+                    replace(result, content=instructions + "\n" + result.content)
+                    if instructions
+                    else result
+                )
+            case FindSymbolsInput():
+
+                def allowed_symbol(path):
+                    name = path.relative_to(self.workspace.root).as_posix()
+                    decisions = {
+                        self.policy.check(
+                            "read_file",
+                            ReadFileInput(path=name),
+                            workspace=self.workspace,
+                        ),
+                        self.policy.check(
+                            "find_symbols",
+                            FindSymbolsInput(path=name, query=arguments.query),
+                            workspace=self.workspace,
+                        ),
+                    }
+                    return decisions == {"allow"} or (
+                        decision == "ask" and path == target and "deny" not in decisions
+                    )
+
+                result = await asyncio.to_thread(
+                    find_symbols, self.workspace, arguments, allowed_symbol
+                )
+                return (
+                    replace(result, content=instructions + "\n" + result.content)
+                    if instructions
+                    else result
+                )
             case ListFilesInput():
                 result = await asyncio.to_thread(list_files, self.workspace, arguments)
                 return (

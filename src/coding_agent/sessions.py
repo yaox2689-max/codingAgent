@@ -9,12 +9,56 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .agent import AgentState
+from .telemetry import RunMetrics, TokenUsage
 from .workspace import Workspace
 
 LIMIT = 32 * 1024 * 1024
+_TRACE_LIMIT = 2 * 1024 * 1024
+_EVENT_NAMES = {
+    "model_started",
+    "model_completed",
+    "model_failed",
+    "tool_started",
+    "tool_completed",
+    "turn_started",
+    "turn_completed",
+    "turn_failed",
+    "compaction_completed",
+    "trace_rotated",
+}
+
+
+def _safe_event(event):
+    if event.get("event") not in _EVENT_NAMES:
+        raise ValueError("Invalid trace event type.")
+    safe = {"event": event["event"], "timestamp": datetime.now(UTC).isoformat()}
+    for name in ("tool", "error_type", "status"):
+        if name in event:
+            value = event[name]
+            if not isinstance(value, str) or not re.fullmatch(
+                r"[A-Za-z0-9_-]{1,100}", value
+            ):
+                raise ValueError("Invalid trace identifier.")
+            safe[name] = value
+    if "model_call" in event:
+        RunMetrics.from_dict({"model_calls": event["model_call"]})
+        safe["model_call"] = event["model_call"]
+    if "duration_seconds" in event:
+        RunMetrics.from_dict({"model_seconds": event["duration_seconds"]})
+        safe["duration_seconds"] = event["duration_seconds"]
+    if "is_error" in event:
+        if type(event["is_error"]) is not bool:
+            raise ValueError("Invalid trace status.")
+        safe["is_error"] = event["is_error"]
+    if "usage" in event:
+        safe["usage"] = (
+            asdict(TokenUsage(**event["usage"])) if event["usage"] is not None else None
+        )
+    return safe
 
 
 class SessionError(RuntimeError):
@@ -240,6 +284,7 @@ class SessionStore:
         row = self.read_record(session_id, ".json")
         try:
             state = row["state"]
+            state["metrics"] = RunMetrics.from_dict(state.get("metrics", {}))
             validate_messages(state["messages"])
             if not isinstance(state["changed_files"], list) or not all(
                 isinstance(p, str) for p in state["changed_files"]
@@ -277,6 +322,63 @@ class SessionStore:
             row = self.read_record(path.stem, ".json")
             result.append({field: row[field] for field in ("id", "model", "updated")})
         return sorted(result, key=lambda item: item["updated"], reverse=True)
+
+    def append_event(self, session_id, event):
+        try:
+            line = (json.dumps(_safe_event(event), ensure_ascii=False) + "\n").encode(
+                "utf-8"
+            )
+            path = self._path(session_id, ".events.jsonl")
+            existing = b""
+            if path.exists():
+                with path.open("rb") as stream:
+                    existing = stream.read(_TRACE_LIMIT + 1)
+                if len(existing) > _TRACE_LIMIT:
+                    raise ValueError("Trace exceeds its size limit.")
+                if existing and not existing.endswith(b"\n"):
+                    boundary = existing.rfind(b"\n")
+                    existing = existing[: boundary + 1]
+            contents = existing + line
+            if len(contents) > _TRACE_LIMIT:
+                marker = b'{"event":"trace_rotated"}\n'
+                tail = contents[-(_TRACE_LIMIT - len(marker)) :]
+                contents = marker + tail.partition(b"\n")[2]
+            atomic_write(path, contents)
+        except (OSError, ValueError, TypeError) as exc:
+            raise SessionError(
+                f"Cannot write session trace ({type(exc).__name__})."
+            ) from exc
+
+    def read_events(self, session_id, *, limit=50):
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise SessionError("Trace limit must be between 1 and 1000.")
+        path = self._path(session_id, ".events.jsonl")
+        if not path.exists():
+            return {"events": [], "partial": False, "rotated": False}
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(_TRACE_LIMIT + 1)
+            if len(data) > _TRACE_LIMIT:
+                raise ValueError("Trace exceeds its size limit.")
+            partial = bool(data) and not data.endswith(b"\n")
+            lines = data.splitlines()
+            if partial:
+                lines.pop()
+            events = [json.loads(line) for line in lines if line]
+            if not all(
+                isinstance(event, dict) and event.get("event") in _EVENT_NAMES
+                for event in events
+            ):
+                raise ValueError("Invalid trace record.")
+            return {
+                "events": events[-limit:],
+                "partial": partial,
+                "rotated": bool(events) and events[0]["event"] == "trace_rotated",
+            }
+        except (OSError, ValueError) as exc:
+            raise SessionError(
+                f"Cannot read session trace ({type(exc).__name__})."
+            ) from exc
 
     def latest(self):
         rows = self.list_sessions()
