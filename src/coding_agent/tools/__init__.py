@@ -72,7 +72,9 @@ class RunCommandInput(_ToolInput):
     purpose: Literal["inspect", "verify"]
 
 
-def tool_definitions(include_edit: bool = True) -> list[dict[str, Any]]:
+def tool_definitions(
+    include_edit: bool = True, *, include_command: bool = True
+) -> list[dict[str, Any]]:
     definitions = (
         ("list_files", "List files under a workspace directory.", ListFilesInput),
         ("read_file", "Read numbered text lines and the file SHA-256.", ReadFileInput),
@@ -111,7 +113,8 @@ def tool_definitions(include_edit: bool = True) -> list[dict[str, Any]]:
             },
         }
         for name, description, model in definitions
-        if include_edit or name != "edit_file"
+        if (include_edit or name != "edit_file")
+        and (include_command or name != "run_command")
     ]
 
 
@@ -123,6 +126,7 @@ class LocalTools:
         io: AgentIO,
         *,
         allow_edit: bool = True,
+        allow_command: bool = True,
         cancel_event: asyncio.Event | None = None,
         project_context: ProjectContext | None = None,
         checkpoints: CheckpointManager | None = None,
@@ -131,6 +135,7 @@ class LocalTools:
         self.policy = policy
         self.io = io
         self.allow_edit = allow_edit
+        self.allow_command = allow_command
         self.cancel_event = cancel_event
         self.project_context = project_context
         self.checkpoints = checkpoints
@@ -172,6 +177,8 @@ class LocalTools:
 
         if call.name == "edit_file" and not self.allow_edit:
             return ToolResult("File editing is disabled.", is_error=True)
+        if call.name == "run_command" and not self.allow_command:
+            return ToolResult("Shell commands are disabled.", is_error=True)
         decision, target = self.policy.authorize(
             call.name, arguments, workspace=self.workspace
         )

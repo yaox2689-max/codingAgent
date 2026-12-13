@@ -105,7 +105,8 @@ def _install_run_fakes(monkeypatch, assembly: _Assembly):
             self.workspace = workspace
             self.policy = policy
             self.io = io
-            self.allow_edit = True
+            self.allow_edit = _kwargs.get("allow_edit", True)
+            self.allow_command = _kwargs.get("allow_command", True)
 
         async def execute(self, _call):
             raise AssertionError("No tool call expected")

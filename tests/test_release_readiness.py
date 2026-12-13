@@ -126,9 +126,9 @@ def test_public_repository_files_exist_and_are_linked():
 def test_ci_is_windows_only_least_privilege_and_sha_pinned():
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
-    assert re.findall(r"(?m)^\s*runs-on:\s*(\S+)\s*$", workflow) == [
+    assert set(re.findall(r"(?m)^\s*runs-on:\s*(\S+)\s*$", workflow)) == {
         "windows-2022"
-    ]
+    }
     for version in ("3.12", "3.13", "3.14"):
         assert f'"{version}"' in workflow
     assert re.search(r"(?m)^permissions:\s*\{\}\s*$", workflow)
@@ -147,11 +147,26 @@ def test_ci_is_windows_only_least_privilege_and_sha_pinned():
     uses = re.findall(r"uses:\s*([^@\s]+)@([^\s#]+)", workflow)
     assert {action for action, _revision in uses} == {
         "actions/checkout",
+        "actions/upload-artifact",
         "astral-sh/setup-uv",
     }
     assert all(
         re.fullmatch(r"[0-9a-f]{40}", revision) for _action, revision in uses
     )
+
+
+def test_only_successful_main_pushes_can_deliver_distributions():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    checks, _, delivery = workflow.partition("\n    deliver:\n")
+
+    assert "actions/upload-artifact@" not in checks
+    assert re.search(r"(?m)^        needs: test$", delivery)
+    assert re.search(
+        r"(?m)^        if: github.event_name == 'push' && github.ref == 'refs/heads/main'$",
+        delivery,
+    )
+    assert "actions/upload-artifact@" in delivery
+    assert "if-no-files-found: error" in delivery
 
 
 def test_dependabot_monitors_python_and_actions():

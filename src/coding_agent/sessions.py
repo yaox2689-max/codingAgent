@@ -28,11 +28,13 @@ _EVENT_NAMES = {
     "turn_completed",
     "turn_failed",
     "compaction_completed",
+    "check_started",
+    "check_completed",
     "trace_rotated",
 }
 
 
-def _safe_event(event):
+def safe_event(event):
     if event.get("event") not in _EVENT_NAMES:
         raise ValueError("Invalid trace event type.")
     safe = {"event": event["event"], "timestamp": datetime.now(UTC).isoformat()}
@@ -47,6 +49,10 @@ def _safe_event(event):
     if "model_call" in event:
         RunMetrics.from_dict({"model_calls": event["model_call"]})
         safe["model_call"] = event["model_call"]
+    if "check" in event:
+        if type(event["check"]) is not int or event["check"] < 1:
+            raise ValueError("Invalid check number.")
+        safe["check"] = event["check"]
     if "duration_seconds" in event:
         RunMetrics.from_dict({"model_seconds": event["duration_seconds"]})
         safe["duration_seconds"] = event["duration_seconds"]
@@ -325,7 +331,7 @@ class SessionStore:
 
     def append_event(self, session_id, event):
         try:
-            line = (json.dumps(_safe_event(event), ensure_ascii=False) + "\n").encode(
+            line = (json.dumps(safe_event(event), ensure_ascii=False) + "\n").encode(
                 "utf-8"
             )
             path = self._path(session_id, ".events.jsonl")

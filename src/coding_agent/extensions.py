@@ -60,7 +60,9 @@ class ExtensionTools:
         self.context = context
         self.model = model
         self.clients: dict[str, MCPClient] = {}
-        self.definitions = tool_definitions(include_edit=local.allow_edit)
+        self.definitions = tool_definitions(
+            include_edit=local.allow_edit, include_command=local.allow_command
+        )
         for name, description, schema in (
             (
                 "load_skill",
@@ -85,6 +87,8 @@ class ExtensionTools:
             )
 
     async def connect(self, *, on_launch: Callable[[], None] | None = None) -> bool:
+        if not self.local.allow_command:
+            return False
         launched = False
         for name, server in self.settings.mcp_servers.items():
             command = subprocess.list2cmdline([server.command, *server.args])
@@ -128,6 +132,8 @@ class ExtensionTools:
         )
 
     async def execute(self, call: ToolCall) -> ToolResult:
+        if not self.local.allow_command:
+            return await self._execute(call)
         before = await self._hooks("before_tool", call)
         if before.is_error:
             return before
@@ -235,27 +241,14 @@ class ExtensionTools:
             self.local.policy,
             child_io,
             allow_edit=False,
+            allow_command=False,
             project_context=self.context,
         )
-        definitions = [
-            entry
-            for entry in tool_definitions(include_edit=False)
-            if entry["function"]["name"] != "run_command"
-        ]
-        names = {entry["function"]["name"] for entry in definitions}
-
-        async def execute(call: ToolCall) -> ToolResult:
-            if call.name not in names:
-                return ToolResult(
-                    "This tool is disabled in a read-only subagent.", is_error=True
-                )
-            return await local.execute(call)
-
         child = CodingAgent(
             self.model,
             child_io,
-            definitions,
-            execute,
+            tool_definitions(include_edit=False, include_command=False),
+            local.execute,
             max_steps=8,
             context_budget_chars=self.settings.context_budget_chars,
         )

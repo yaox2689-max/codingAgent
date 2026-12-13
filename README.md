@@ -153,7 +153,8 @@ uv run --env-file .env coding-agent run
 uv run --env-file .env coding-agent run "修复失败测试" --model deepseek-flash --max-steps 30
 ```
 
-`run` 省略任务文本时会读取一次输入，任务结束后退出。
+`run` 默认以文本模式运行，省略任务时会读取一次输入，任务结束后退出。
+只想调查代码或讨论方案时，使用 `coding-agent run "分析修改方案" --read-only`。
 
 在 `run` 或 `chat` 中使用 `--auto` 会自动批准模型请求的文件编辑和 shell 命令。
 
@@ -170,6 +171,46 @@ uv run --env-file .env coding-agent run "实现需求并运行测试" --auto
 $agentRoot = "C:\path\to\CodingAgent"
 uv run --project $agentRoot --env-file "$agentRoot\.env" coding-agent run
 ```
+
+## 脚本与 CI
+
+`run` 和 `review` 支持 `--output-format json`（只输出一个结果）和 `--output-format jsonl`
+（逐行输出事件，最后一行为结果）。这两种模式都不会停下来询问，遇到需人工批准的操作会拒绝。
+默认禁用编辑、shell、Hook 和 MCP，项目中的 `allow` 规则也无法重新开启。文本模式可用
+`--read-only` 施加相同的工具限制。只读限制针对模型可用的工具，`run` 仍写入本地会话和事件日志。
+
+```powershell
+# PowerShell 7。检查进程退出码后再使用报告
+$raw = coding-agent review --base main --output-format json
+if ($LASTEXITCODE -ne 0) { throw "审查未完成" }
+($raw | ConvertFrom-Json).text
+
+# 从标准输入读取多行任务，要求 UTF-8，最多 1,000,000 字节
+Get-Content -Raw -Encoding utf8 task.txt | coding-agent run - --output-format jsonl
+```
+
+需要自动修改时，仅在可信、隔离的工作区对 `run` 显式使用 `--auto`。它会启用当前用户权限下的
+编辑、命令和项目扩展。不要在含凭据的环境中对不受信任的 PR 运行此模式。
+
+```powershell
+coding-agent run "修复失败测试" --auto --output-format json --check "uv run pytest -q" --check "uv run ruff check ."
+if ($LASTEXITCODE -ne 0) { throw "任务或必需检查失败" }
+```
+
+`--check` 可重复传入。模型给出最终回复时，CLI 在工作区根目录按顺序执行这些命令，每条默认限时
+120 秒。检查遵守 `run_command` 权限，跳过项目 Hook。首个拒绝、超时或非零退出会阻止成功回复，
+返回 `unverified` 和退出码 1。即使模型已自行验证，指定检查仍须全部通过。未指定 `--check` 时，
+沿用模型选择验证命令的逻辑。只读模式不能使用 `--check`，结构化输出下须显式配合 `--auto`。
+
+| 结果字段 | 含义 |
+| --- | --- |
+| `event`、`status`、`exit_code` | 最终事件为 `result`。完成为 `completed`（0），未验证为 `unverified`（1），失败为 `failed`（1 或 2），取消为 `cancelled`（130） |
+| `verification`、`checks` | `not_run`、`pending` 或 `passed`，另有指定检查的 `requested` 和 `passed` 数量 |
+| `text`、`error_type` | 最终回复或失败摘要，以及可用的异常类型。诊断写入 stderr。参数解析错误直接退出 2 |
+| `session_id`、`read_only`、`changed_files`、`metrics` | 会话 ID（审查为 null）、只读标记、文件工具编辑路径和调用统计。外部命令的文件变化需另查 Git |
+
+审查退出码 0 表示审查流程完成，是否有缺陷需查看 `text`。JSONL 进度事件省略工具参数、命令输出和源码，
+最终回复仍可能引用项目内容，保存报告时应按项目资料处理。
 
 ## 代码审查模式
 
@@ -192,8 +233,9 @@ Review 复用同一个 Agent Loop，但不会向模型暴露 `edit_file`，执�
 避免后续证据意外来自不同的脏工作树。敏感文件名会保留在范围摘要中，但内容不会进入
 初始模型请求；默认 review 如需读取该文件，仍必须通过敏感读取审批。
 
-非 Git 目录会进入 whole-workspace review；此时没有 diff，Agent 使用读取和搜索工具
-检查工作区。
+从仓库子目录运行时，三种范围都只审查当前目录及其子目录，权限路径也相对当前目录。
+非 Git 目录默认进行全工作区审查，Agent 使用读取和搜索工具检查工作区。
+显式指定 `--staged` 或 `--base` 时必须能取得对应的 Git 范围，否则在请求模型前失败。
 
 ## 本地工具
 
@@ -369,6 +411,12 @@ uv run ty check
 uv build
 uv run coding-agent evaluate
 ```
+
+[GitHub Actions](.github/workflows/ci.yml) 在 PR 和推送到 `main` 时使用 Windows 和
+Python 3.12、3.13、3.14 运行测试、Ruff、ty 和构建。每个版本在仓库外按锁定的运行时依赖隔离安装
+wheel，执行全部离线评测。推送到 `main` 且矩阵通过后，交付任务重新构建并复测待上传的 wheel，
+将 wheel、源码包和 `evaluation.json` 保存为 `coding-agent-dist`，可从对应 Actions 运行记录下载。
+工作流无需模型密钥，不发布到 PyPI。
 
 真实 API 冒烟测试是显式 opt-in，会产生 API 费用：
 

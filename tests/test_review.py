@@ -99,6 +99,43 @@ def test_base_review_uses_merge_base_and_excludes_worktree(tmp_path):
     assert base[:12] in scope
 
 
+@pytest.mark.parametrize("mode", ["default", "staged", "base"])
+def test_subdirectory_review_uses_workspace_paths_for_diff_and_permissions(
+    tmp_path, mode
+):
+    _repository(tmp_path)
+    project = tmp_path / "app"
+    project.mkdir()
+    public = project / "public.py"
+    public.write_text("index marker\n", encoding="utf-8")
+    (project / "private.py").write_text("restricted marker\n", encoding="utf-8")
+    (tmp_path / "outside.py").write_text("outside marker\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    if mode == "base":
+        _git(tmp_path, "commit", "-qm", "add project")
+    public.write_text("working tree marker\n", encoding="utf-8")
+    (project / "new.py").write_text("untracked marker\n", encoding="utf-8")
+    settings = project / ".coding-agent"
+    settings.mkdir()
+    (settings / "settings.toml").write_text(
+        '[[permissions]]\ntool="read_file"\npath="private.py"\naction="deny"\n',
+        encoding="utf-8",
+    )
+
+    scope = collect_review_scope(
+        Workspace(project),
+        staged=mode == "staged",
+        base="HEAD~1" if mode == "base" else None,
+    )
+
+    assert "public.py" in scope and "app/public.py" not in scope
+    assert "private.py" in scope and "restricted marker" not in scope
+    assert "outside.py" not in scope and "outside marker" not in scope
+    assert ("working tree marker" in scope) == (mode == "default")
+    assert ("untracked marker" in scope) == (mode == "default")
+    assert ("index marker" in scope) == (mode != "default")
+
+
 def test_non_git_review_selects_whole_workspace_without_inventing_diff(tmp_path):
     (tmp_path / "app.py").write_text("print('hello')\n", encoding="utf-8")
 
@@ -106,6 +143,12 @@ def test_non_git_review_selects_whole_workspace_without_inventing_diff(tmp_path)
 
     assert "whole workspace" in scope.lower()
     assert "no diff" in scope.lower()
+
+
+@pytest.mark.parametrize(("staged", "base"), [(True, None), (False, "main")])
+def test_explicit_git_scope_fails_outside_a_repository(tmp_path, staged, base):
+    with pytest.raises(RuntimeError, match="Git"):
+        collect_review_scope(Workspace(tmp_path), staged=staged, base=base)
 
 
 def test_default_review_redacts_untracked_sensitive_file_before_prompt(tmp_path):

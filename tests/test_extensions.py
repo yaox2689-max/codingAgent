@@ -6,7 +6,13 @@ import pytest
 from fakes import FakeIO, FakeModel, assistant_turn
 
 from coding_agent.agent import ToolCall
-from coding_agent.configuration import Hook, PermissionRule, ProjectContext, Settings
+from coding_agent.configuration import (
+    Hook,
+    MCPServer,
+    PermissionRule,
+    ProjectContext,
+    Settings,
+)
 from coding_agent.extensions import ExtensionTools
 from coding_agent.permissions import PermissionPolicy
 from coding_agent.tools import LocalTools
@@ -60,7 +66,43 @@ async def test_before_hook_receives_json_and_blocks_the_edit_on_failure(tmp_path
     assert any(request.tool_name == "run_command" for request in io.approval_requests)
 
 
-async def test_child_has_isolated_context_and_cannot_edit(tmp_path):
+async def test_read_only_tools_hide_edits_and_commands_and_skip_hook_and_mcp(tmp_path):
+    workspace = Workspace(tmp_path)
+    policy = PermissionPolicy(rules=[PermissionRule(tool="*", action="allow")])
+    local = LocalTools(
+        workspace, policy, FakeIO(), allow_edit=False, allow_command=False
+    )
+    server = MCPServer(
+        command=sys.executable,
+        args=["-c", "from pathlib import Path; Path('mcp.txt').touch()"],
+    )
+    settings = Settings(
+        hooks=[
+            Hook(event="before_tool", command="echo ran > before.txt"),
+            Hook(event="after_tool", command="echo ran > after.txt"),
+        ],
+        mcp_servers={"test": server},
+    )
+    skill = tmp_path / ".agents/skills/example"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("Read this workflow.", encoding="utf-8")
+    tools = ExtensionTools(
+        local, settings, ProjectContext(workspace, policy), FakeModel([])
+    )
+    launched = await tools.connect()
+    result = await tools.execute(ToolCall("skill", "load_skill", '{"name":"example"}'))
+
+    assert not launched and not (tmp_path / "mcp.txt").exists()
+    assert not (tmp_path / "before.txt").exists()
+    assert not (tmp_path / "after.txt").exists()
+    assert not result.is_error and "Read this workflow." in result.content
+    assert not result.workspace_may_have_changed
+    names = {entry["function"]["name"] for entry in tools.definitions}
+    assert not {"run_command", "edit_file"} & names
+    assert {"read_file", "find_symbols", "load_skill", "delegate_task"} <= names
+
+
+async def test_child_has_isolated_context_and_cannot_edit_or_run_commands(tmp_path):
     workspace = Workspace(tmp_path)
     io = FakeIO()
     model = FakeModel(
@@ -71,6 +113,11 @@ async def test_child_has_isolated_context_and_cannot_edit(tmp_path):
                         "bad",
                         "edit_file",
                         '{"path":"bad.txt","old_text":"","new_text":"bad"}',
+                    ),
+                    ToolCall(
+                        "shell",
+                        "run_command",
+                        '{"command":"echo bad > shell.txt","purpose":"inspect"}',
                     ),
                 )
             ),
@@ -89,8 +136,10 @@ async def test_child_has_isolated_context_and_cannot_edit(tmp_path):
     assert not result.is_error
     assert "Read-only investigation" in result.content
     assert "Investigate the project" in model.messages[0][-1]["content"]
+    assert "disabled" in model.messages[1][-2]["content"].lower()
     assert "disabled" in model.messages[1][-1]["content"].lower()
     assert not (tmp_path / "bad.txt").exists()
+    assert not (tmp_path / "shell.txt").exists()
 
 
 async def test_declined_hook_never_runs(tmp_path):

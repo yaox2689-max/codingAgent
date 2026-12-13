@@ -48,6 +48,7 @@ from coding_agent.providers import (
     ModelConfigError,
     resolve_model_config,
 )
+from coding_agent.reporting import TaskReport
 from coding_agent.sessions import SessionError, SessionStore, atomic_write
 from coding_agent.telemetry import ModelBudgetExceeded, RunMetrics
 from coding_agent.tools import LocalTools, ReadFileInput, tool_definitions
@@ -116,7 +117,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = commands.add_parser("run", help="Run a coding task")
     chat = commands.add_parser("chat", help="Start an interactive coding session")
-    run.add_argument("prompt", nargs="?", help="Coding task to run")
+    run.add_argument("prompt", nargs="?", help="Coding task, or - for UTF-8 stdin")
+    run.add_argument(
+        "--check",
+        action="append",
+        metavar="COMMAND",
+        default=[],
+        help="Require a final shell check to pass (repeatable, in order)",
+    )
     chat.add_argument("prompt", nargs="?", help="Optional first task in the session")
     for command in (run, chat):
         command.add_argument(
@@ -143,6 +151,18 @@ def build_parser() -> argparse.ArgumentParser:
     trace.add_argument("--limit", type=int, default=50, help="Recent events, 1 to 1000")
 
     review = commands.add_parser("review", help="Review changes in the Git repository")
+    for command in (run, review):
+        command.add_argument(
+            "--output-format",
+            choices=("text", "json", "jsonl"),
+            default="text",
+            help="JSON and JSONL are non-interactive and read-only unless run --auto",
+        )
+        command.add_argument(
+            "--read-only",
+            action="store_true",
+            help="Disable edits, shell commands, hooks and MCP servers",
+        )
     scope = review.add_mutually_exclusive_group()
     scope.add_argument("--staged", action="store_true", help="Review staged changes")
     scope.add_argument(
@@ -228,6 +248,45 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError, OverflowError, SessionError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
+    output_format = getattr(args, "output_format", "text")
+    auto = getattr(args, "auto", False)
+    read_only = getattr(args, "read_only", False) or (
+        output_format != "text" and not auto
+    )
+    report = TaskReport(output_format, read_only, getattr(args, "check", []))
+    try:
+        code = await _dispatch(args, report)
+    except asyncio.CancelledError:
+        print("Cancelled.", file=sys.stderr)
+        code = 130
+    except (
+        ModelConfigError,
+        ModelProviderError,
+        ModelBudgetExceeded,
+        SessionError,
+        CheckpointError,
+        ContextLimitError,
+        OSError,
+        ValueError,
+    ) as exc:
+        report.error_type = type(exc).__name__
+        print(str(exc), file=sys.stderr)
+        code = 2 if isinstance(exc, ModelConfigError) else 1
+    report.finish(code)
+    return code
+
+
+async def _dispatch(args: argparse.Namespace, report: TaskReport) -> int:
+    if report.read_only and (getattr(args, "auto", False) or report.checks):
+        print(
+            "Read-only mode disallows --auto and --check. "
+            "Batch runs are read-only by default.",
+            file=sys.stderr,
+        )
+        return 2
+    if any(not command.strip() for command in report.checks):
+        print("A non-empty --check command is required.", file=sys.stderr)
+        return 2
     if any(
         value is not None and value < 1
         for value in (args.max_model_calls, args.max_output_tokens)
@@ -238,14 +297,10 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
         return await _evaluate_command(args)
     config = None
     if not getattr(args, "resume", None):
-        try:
-            config = _resolve_with_profile(args.provider, args.model, args.base_url)
-        except ModelConfigError as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
+        config = _resolve_with_profile(args.provider, args.model, args.base_url)
     if args.command == "review":
         assert config is not None
-        return await _review_command(args, config)
+        return await _review_command(args, config, report)
     if args.max_steps < 1 or (
         args.context_budget_chars is not None and args.context_budget_chars < 8000
     ):
@@ -254,7 +309,7 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    return await _run_command(args, config)
+    return await _run_command(args, config, report)
 
 
 def _resolve_with_profile(
@@ -429,53 +484,39 @@ def collect_review_scope(
     workspace: Workspace, *, staged: bool, base: str | None
 ) -> str:
     if not _inside_git_worktree(workspace):
+        if staged or base is not None:
+            raise RuntimeError("--staged and --base require a Git worktree.")
         return (
             "No Git repository was found. Review the whole workspace using the "
             "available read and search tools; no diff is available."
         )
 
+    # Permission checks and the second diff both use paths relative to workspace.root.
+    diff_options = ("diff", "--relative", "--no-ext-diff", "--no-color")
     if base is not None:
         merge_base = _git_text(workspace, "merge-base", "--", base, "HEAD").strip()
         if not merge_base:
             raise RuntimeError(f"Git could not find a merge base for {base!r}.")
-        diff_arguments = (
-            "diff",
-            "--no-ext-diff",
-            "--no-color",
-            f"{merge_base}..HEAD",
-        )
-        tracked, sensitive_tracked = _git_paths(workspace, *diff_arguments)
+        diff_arguments = (*diff_options, f"{merge_base}..HEAD")
         label = (
             f"Committed changes from merge-base {merge_base} to HEAD. "
             "Working-tree changes are excluded. Workspace tools are disabled so "
             "follow-up evidence cannot come from a different version."
         )
     elif staged:
-        diff_arguments = (
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-color",
-            "HEAD",
-        )
-        tracked, sensitive_tracked = _git_paths(workspace, *diff_arguments)
+        diff_arguments = (*diff_options, "--cached", "HEAD")
         label = (
             "Staged changes from HEAD to the index. Workspace tools are disabled so "
             "follow-up evidence cannot come from the dirty worktree."
         )
     else:
-        diff_arguments = (
-            "diff",
-            "--no-ext-diff",
-            "--no-color",
-            "HEAD",
-        )
-        tracked, sensitive_tracked = _git_paths(workspace, *diff_arguments)
+        diff_arguments = (*diff_options, "HEAD")
         label = (
             "Staged and unstaged tracked changes relative to HEAD, plus unignored "
             "untracked UTF-8 text files."
         )
 
+    tracked, sensitive_tracked = _git_paths(workspace, *diff_arguments)
     protected = set(sensitive_tracked)
     policy = PermissionPolicy(rules=load_settings(workspace).permissions)
     safe_tracked = [path for path in tracked if path not in protected]
@@ -692,15 +733,36 @@ def _new_file_patch(relative: str, text: str) -> str:
     return patch
 
 
-async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> int:
+def _task_io(policy: PermissionPolicy, report: TaskReport) -> TerminalIO:
+    if report.batch:
+        return TerminalIO(policy, console=Console(quiet=True), input_fn=lambda _: "n")
+    return TerminalIO(policy)
+
+
+async def _run_command(
+    args: argparse.Namespace, config: ModelConfig | None, report: TaskReport
+) -> int:
     task = args.prompt
     if args.command == "run":
-        if task is None:
+        if task == "-":
+            if sys.stdin.isatty():
+                print("Pipe the task to stdin when using -.", file=sys.stderr)
+                return 2
+            data = sys.stdin.buffer.read(1_000_001)
+            if len(data) > 1_000_000:
+                print("Task exceeds the stdin limit of 1 MB.", file=sys.stderr)
+                return 2
+            try:
+                task = data.decode("utf-8-sig").strip()
+            except UnicodeDecodeError:
+                print("Task input must be UTF-8.", file=sys.stderr)
+                return 2
+        elif task is None and not report.batch:
             try:
                 task = input("Task: ").strip()
             except EOFError:
                 task = ""
-        if not task:
+        if not task or not task.strip():
             print("A non-empty coding task is required.", file=sys.stderr)
             return 2
 
@@ -725,6 +787,7 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
             identifier = store.create(
                 config.model, provider=config.provider, base_url=config.base_url
             )
+        report.session_id = identifier
         with ExitStack() as stack:
             stack.enter_context(store.lock(identifier))
             state, _ = store.load(identifier)
@@ -744,6 +807,16 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                     _normalize_provider_history(state)
             assert config is not None
             system_prompt = _project_prompt(context)
+            if report.read_only:
+                system_prompt += (
+                    "\nRead-only run. Inspect and explain or propose changes. "
+                    "Editing, shell commands, hooks and MCP are disabled."
+                )
+            elif report.checks:
+                system_prompt += (
+                    "\nThe CLI will run the user's required checks after your final reply. "
+                    "Do not claim these checks have already passed."
+                )
             if resume:
                 repair_interrupted_tools(state)
                 state.messages = [
@@ -767,7 +840,7 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                 state.messages = list(
                     initial_messages(system_prompt, workspace.summary())
                 )
-            io = TerminalIO(policy)
+            io = _task_io(policy, report)
             io.console.print(
                 f"Workspace: {workspace.root}", markup=False, soft_wrap=True
             )
@@ -775,7 +848,11 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                 f"Model: {config.provider}/{config.model}", markup=False, soft_wrap=True
             )
             io.console.print(f"Session: {identifier}", markup=False)
-            if args.auto:
+            if args.auto and report.batch:
+                print(
+                    "Warning: --auto enables edits and shell commands.", file=sys.stderr
+                )
+            elif args.auto:
                 io.console.print(
                     "Warning: --auto allows model-requested writes and shell commands "
                     "with your current user permissions.",
@@ -799,7 +876,8 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                 workspace,
                 policy,
                 io,
-                allow_edit=True,
+                allow_edit=not report.read_only,
+                allow_command=not report.read_only,
                 project_context=context,
                 checkpoints=checkpoints,
             )
@@ -808,6 +886,7 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
             def save(current: AgentState) -> None:
                 nonlocal state
                 state = current
+                report.state = current
                 store.save(
                     identifier,
                     current,
@@ -820,6 +899,10 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                 state.workspace_dirty = True
                 save(state)
 
+            def record_event(event: dict) -> None:
+                store.append_event(identifier, event)
+                report.on_event(event)
+
             try:
                 await extensions.connect(on_launch=starting_server)
                 agent = CodingAgent(
@@ -830,8 +913,11 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                     max_steps=args.max_steps,
                     max_model_calls=args.max_model_calls,
                     on_state=save,
-                    on_event=lambda event: store.append_event(identifier, event),
+                    on_event=record_event,
                     context_budget_chars=settings.context_budget_chars,
+                    final_check=(lambda: report.run_checks(local_tools, record_event))
+                    if report.checks
+                    else None,
                 )
                 extensions.model = agent.model
                 agent.workspace_dirty_on_start = state.workspace_dirty
@@ -851,27 +937,11 @@ async def _run_command(args: argparse.Namespace, config: ModelConfig | None) -> 
                 result = await agent.run(
                     task, system_prompt, workspace_summary=workspace.summary()
                 )
+                report.result = result
                 _show_metrics(io, state.metrics)
                 return _exit_code(result, sys.stderr)
             finally:
                 await extensions.close()
-    except ModelConfigError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    except (
-        ModelProviderError,
-        ModelBudgetExceeded,
-        SessionError,
-        CheckpointError,
-        ContextLimitError,
-        OSError,
-        ValueError,
-    ) as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    except asyncio.CancelledError:
-        print("Cancelled.", file=sys.stderr)
-        return 130
     finally:
         if io is not None:
             io.finish_output()
@@ -1079,7 +1149,9 @@ async def _chat(
     return 0
 
 
-async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
+async def _review_command(
+    args: argparse.Namespace, config: ModelConfig, report: TaskReport
+) -> int:
     workspace = Workspace(Path.cwd())
     try:
         settings = load_settings(workspace)
@@ -1089,16 +1161,22 @@ async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
             staged=args.staged,
             base=args.base,
         )
-    except (RuntimeError, ValueError, OSError) as exc:
+    except RuntimeError as exc:
+        report.error_type = "ReviewScopeError"
         print(str(exc), file=sys.stderr)
         return 1
 
     policy = PermissionPolicy(rules=settings.permissions)
-    io = TerminalIO(policy)
+    io = _task_io(policy, report)
     model = _model_client(config, max_output_tokens=args.max_output_tokens)
     context = ProjectContext(workspace, policy)
     local_tools = LocalTools(
-        workspace, policy, io, allow_edit=False, project_context=context
+        workspace,
+        policy,
+        io,
+        allow_edit=False,
+        allow_command=not report.read_only,
+        project_context=context,
     )
     scoped = args.staged or args.base is not None
 
@@ -1116,20 +1194,23 @@ async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
             "\n\nWorkspace tools are disabled for this staged/base review. Treat the "
             "supplied Git diff as the authoritative version."
         )
-    metrics = RunMetrics()
+    elif report.read_only:
+        diff_scope += "\n\nShell commands are disabled for this review."
 
     def record(current: AgentState) -> None:
-        nonlocal metrics
-        metrics = current.metrics
+        report.state = current
 
     agent = CodingAgent(
         model,
         io,
-        [] if scoped else tool_definitions(include_edit=False),
+        []
+        if scoped
+        else tool_definitions(include_edit=False, include_command=not report.read_only),
         execute_review_tool,
         max_steps=30,
         max_model_calls=args.max_model_calls,
         on_state=record,
+        on_event=report.on_event,
     )
     agent.context_budget_chars = settings.context_budget_chars
     try:
@@ -1145,20 +1226,10 @@ async def _review_command(args: argparse.Namespace, config: ModelConfig) -> int:
                 else workspace.summary()
             ),
         )
-    except (
-        ModelProviderError,
-        ModelBudgetExceeded,
-        ContextLimitError,
-        ValueError,
-    ) as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    except asyncio.CancelledError:
-        print("Cancelled.", file=sys.stderr)
-        return 130
+        report.result = result
     finally:
         io.finish_output()
-        _show_metrics(io, metrics)
+        _show_metrics(io, report.state.metrics)
     return _exit_code(result, sys.stderr)
 
 

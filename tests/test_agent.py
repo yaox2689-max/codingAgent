@@ -29,6 +29,37 @@ async def test_text_only_turn_finishes_verified_when_nothing_changed():
     ]
 
 
+async def test_final_check_failure_withholds_streamed_success_and_saves_dirty_state():
+    class StreamingModel:
+        async def complete(self, messages, tools, on_text=None):
+            assert on_text is not None
+            await on_text("All green.")
+            return assistant_turn("All green.")
+
+    saved = []
+
+    async def check():
+        assert saved[-1] == (True, None)
+        return ToolResult("Check 1 failed.", is_error=True)
+
+    io = FakeIO()
+    agent = CodingAgent(
+        StreamingModel(),
+        io,
+        [],
+        ScriptedExecutor([]),
+        final_check=check,
+        on_state=lambda s: saved.append((s.workspace_dirty, s.verification_command)),
+    )
+    state = AgentState([], verification_command="previously successful")
+    result = await agent.run_turn("Check this.", state)
+
+    assert result.status == "unverified"
+    assert saved[-1] == (True, None)
+    assert io.texts == ["Check 1 failed."]
+    assert "All green." not in str(state.messages)
+
+
 async def test_follow_up_still_requires_verification_after_previous_turn_hit_step_limit():
     edit = ToolCall("edit-1", "edit_file", "{}")
     verify = ToolCall("verify-1", "run_command", "{}")

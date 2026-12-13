@@ -109,6 +109,7 @@ class CodingAgent:
         max_model_calls: int | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         context_budget_chars: int = 180_000,
+        final_check: Callable[[], Awaitable[ToolResult]] | None = None,
     ) -> None:
         self._owns_model = not isinstance(model, ModelTelemetry)
         self.model = (
@@ -123,6 +124,7 @@ class CodingAgent:
         self.max_steps = max_steps
         self.on_state = on_state
         self.context_budget_chars = context_budget_chars
+        self.final_check = final_check
         self.workspace_dirty_on_start = False
 
     async def run(
@@ -182,13 +184,32 @@ class CodingAgent:
 
             async def on_text(text: str) -> None:
                 nonlocal streamed
-                streamed = True
-                if not state.workspace_dirty:
+                if not state.workspace_dirty and self.final_check is None:
+                    streamed = True
                     await self.io.write_text(text)
 
             turn = await self.model.complete(
                 state.messages, self.tool_definitions, on_text=on_text
             )
+            if not turn.tool_calls and self.final_check is not None:
+                # A cancelled or interrupted check must invalidate earlier evidence.
+                state.workspace_dirty = True
+                state.verification_command = None
+                self._save(state)
+                check = await self.final_check()
+                if check.is_error or not check.verification_command:
+                    state.messages.append(
+                        {"role": "assistant", "content": check.content}
+                    )
+                    await self.io.write_text(check.content)
+                    return AgentResult(
+                        check.content,
+                        "unverified",
+                        tuple(sorted(state.changed_files)),
+                        None,
+                    )
+                state.verification_command = check.verification_command
+                state.workspace_dirty = False
             if not turn.tool_calls and state.workspace_dirty:
                 if state.verification_reminders < 2:
                     state.messages.append(
@@ -219,7 +240,12 @@ class CodingAgent:
                     verification_command=state.verification_command,
                 )
 
-            if turn.text and not streamed and not state.workspace_dirty:
+            if (
+                turn.text
+                and not streamed
+                and not state.workspace_dirty
+                and self.final_check is None
+            ):
                 await self.io.write_text(turn.text)
 
             for call in turn.tool_calls:

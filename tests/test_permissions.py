@@ -8,6 +8,7 @@ import pytest
 from fakes import FakeIO
 
 from coding_agent.agent import ToolCall
+from coding_agent.configuration import PermissionRule
 from coding_agent.permissions import ApprovalRequest, PermissionPolicy
 from coding_agent.tools import (
     EditFileInput,
@@ -195,6 +196,21 @@ async def test_read_only_dispatcher_denies_hallucinated_edit_even_with_auto(tmp_
     assert result.is_error
     assert io.approval_requests == []
     assert not (tmp_path / "new.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_disabled_commands_cannot_be_enabled_by_project_rules(tmp_path):
+    policy = PermissionPolicy(rules=[PermissionRule(tool="*", action="allow")])
+    tools = LocalTools(
+        Workspace(tmp_path), policy, FakeIO(), allow_edit=False, allow_command=False
+    )
+    result = await tools.execute(
+        _call("run_command", command="echo ran > marker.txt", purpose="verify")
+    )
+
+    assert result.is_error and "disabled" in result.content.lower()
+    assert not result.workspace_may_have_changed
+    assert not (tmp_path / "marker.txt").exists()
 
 
 @pytest.mark.asyncio
