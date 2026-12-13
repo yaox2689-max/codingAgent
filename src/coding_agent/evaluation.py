@@ -107,7 +107,7 @@ class _Baseline:
 
 async def _case(case, root, factory, steps, calls, timeout):
     workspace = Workspace(root)
-    source = root / "calc.py"
+    source = workspace.root / "calc.py"
     review = case == "review"
     if case != "create":
         source.write_bytes((REVIEW if review else BAD).encode())
