@@ -1,6 +1,7 @@
 import asyncio
 import os
 import py_compile
+from pathlib import Path
 
 from coding_agent.agent import AssistantTurn
 from coding_agent.evaluation import evaluate
@@ -86,6 +87,16 @@ def test_review_read_evidence_accepts_windows_relative_path():
 
     report = asyncio.run(evaluate(model_factory=WindowsReader, case_ids=["review"]))
     assert report["cases"][0]["success"]
+
+
+def test_review_read_evidence_accepts_relative_workspace_root(tmp_path, monkeypatch):
+    from coding_agent.evaluation import _case
+
+    monkeypatch.chdir(tmp_path)
+    report = asyncio.run(_case("review", Path("."), None, 12, 8, 10))
+
+    assert report["reference_passed"], report["reason"]
+    assert report["success"]
 
 
 def test_reference_checks_are_not_disabled_by_python_optimize(monkeypatch):
